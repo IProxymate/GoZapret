@@ -30,25 +30,26 @@ func (p AssetsPath) Validate() error {
 		return fmt.Errorf("путь должен указывать на директорию: %s", path)
 	}
 
+	for _, file := range []string{
+		filepath.Join("bin", WinwsExecutable), "service.bat",
+		filepath.Join("lua", "blobs.lua"), filepath.Join("lua", "zapret-lib.lua"),
+		filepath.Join("lua", "zapret-antidpi.lua"), filepath.Join("lists", "list-general.txt"),
+	} {
+		info, err := os.Stat(filepath.Join(path, file))
+		if err != nil {
+			return fmt.Errorf("неполный комплект zapret2: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("ожидался файл zapret2: %s", file)
+		}
+	}
+
 	return nil
 }
 
 // String возвращает строковое представление пути
 func (p AssetsPath) String() string {
 	return string(p)
-}
-
-// HasWinws проверяет наличие winws.exe в директории
-func (p AssetsPath) HasWinws() bool {
-	winwsPath := filepath.Join(string(p), "winws.exe")
-	if _, err := os.Stat(winwsPath); err == nil {
-		return true
-	}
-
-	// Проверяем в подпапке bin
-	binWinwsPath := filepath.Join(string(p), "bin", "winws.exe")
-	_, err := os.Stat(binWinwsPath)
-	return err == nil
 }
 
 // StrategyName представляет имя стратегии

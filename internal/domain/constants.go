@@ -157,7 +157,7 @@ const (
 
 // Имена файлов
 const (
-	WinwsExecutable      = "winws.exe"
+	WinwsExecutable      = "winws2.exe"
 	ServiceBatFile       = "service.bat"
 	ListExtraFile        = "list-general-user.txt"
 	ListExcludeFile      = "list-exclude-user.txt"

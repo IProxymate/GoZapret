@@ -42,7 +42,7 @@ func (v *SettingsView) buildContent() fyne.CanvasObject {
 	assetsPath := v.app.Services.Config.GetAssetsPath()
 	assetsPathEntry := widget.NewEntry()
 	assetsPathEntry.SetText(assetsPath.String())
-	assetsPathEntry.SetPlaceHolder("Путь к файлам zapret...")
+	assetsPathEntry.SetPlaceHolder("Папка zapret2 с bin, lists и lua")
 
 	browseButton := widget.NewButton("Обзор...", func() {
 		fileDialog := dialog.NewFolderOpen(func(uri fyne.ListableURI, err error) {
@@ -108,7 +108,7 @@ func (v *SettingsView) buildContent() fyne.CanvasObject {
 
 	// Главный контейнер
 	content := container.NewVBox(
-		widget.NewLabel("Путь к файлам zapret:"),
+		widget.NewLabel("Папка ресурсов Flowseal zapret2"),
 		pathContainer,
 		widget.NewSeparator(),
 		widget.NewLabel("Дополнительные настройки:"),

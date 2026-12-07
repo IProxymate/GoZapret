@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/IProxymate/GoZapret/internal/domain"
 )
@@ -121,80 +122,40 @@ func (w *WorkspaceManager) PrepareWorkingDirectory(assetsPath domain.AssetsPath,
 		return fmt.Errorf("невалидный путь к ресурсам: %w", err)
 	}
 
-	// Создаем поддиректории
-	binDir := filepath.Join(workingDir, domain.BinDirName)
-	listsDir := filepath.Join(workingDir, domain.ListsDirName)
-
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		return fmt.Errorf("ошибка создания директории bin: %w", err)
-	}
-
-	if err := os.MkdirAll(listsDir, 0755); err != nil {
-		return fmt.Errorf("ошибка создания директории lists: %w", err)
-	}
-
-	// Копируем файлы
-	slog.Debug("Копирование файлов из ресурсов", "from", assetsPath, "to", workingDir)
-	if err := w.copyRequiredFiles(assetsPath, binDir, listsDir); err != nil {
-		return fmt.Errorf("ошибка копирования файлов: %w", err)
-	}
-
-	slog.Info("Рабочая директория успешно подготовлена", "dir", workingDir)
-	return nil
-}
-
-// copyRequiredFiles копирует файлы из директорий bin и lists
-func (w *WorkspaceManager) copyRequiredFiles(assetsPath domain.AssetsPath, binDir, listsDir string) error {
-	// Копируем все файлы из bin
-	srcBinDir := filepath.Join(assetsPath.String(), domain.BinDirName)
-	if err := w.copyAllFilesFromDir(srcBinDir, binDir); err != nil {
-		slog.Warn("Ошибка копирования файлов из bin", "error", err)
-	}
-
-	// Копируем все файлы из lists
-	srcListsDir := filepath.Join(assetsPath.String(), domain.ListsDirName)
-	if err := w.copyAllFilesFromDir(srcListsDir, listsDir); err != nil {
-		slog.Warn("Ошибка копирования файлов из lists", "error", err)
-	}
-
-	return nil
-}
-
-// copyAllFilesFromDir копирует все файлы из исходной директории в целевую
-func (w *WorkspaceManager) copyAllFilesFromDir(srcDir, dstDir string) error {
-	if _, err := os.Stat(srcDir); os.IsNotExist(err) {
-		slog.Debug("Исходная директория не существует", "dir", srcDir)
-		return nil
-	}
-
-	entries, err := os.ReadDir(srcDir)
+	workPath, err := filepath.Abs(workingDir)
 	if err != nil {
-		return fmt.Errorf("ошибка чтения директории %s: %w", srcDir, err)
+		return err
 	}
-
-	copiedCount := 0
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	for _, pair := range [][2]string{{assetsPath.String(), workPath}, {workPath, assetsPath.String()}} {
+		rel, err := filepath.Rel(pair[0], pair[1])
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("каталог ресурсов и рабочий каталог должны быть раздельными")
 		}
-
-		srcPath := filepath.Join(srcDir, entry.Name())
-		dstPath := filepath.Join(dstDir, entry.Name())
-
-		data, err := os.ReadFile(srcPath)
+	}
+	for _, name := range []string{domain.BinDirName, domain.ListsDirName, "lua"} {
+		source := filepath.Join(assetsPath.String(), name)
+		target := filepath.Join(workingDir, name)
+		err := filepath.WalkDir(source, func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(source, path)
+			if err != nil {
+				return err
+			}
+			dst := filepath.Join(target, rel)
+			if entry.IsDir() {
+				return os.MkdirAll(dst, 0755)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(dst, data, 0644)
+		})
 		if err != nil {
-			slog.Warn("Ошибка чтения файла", "file", srcPath, "error", err)
-			continue
+			return fmt.Errorf("копирование %s: %w", name, err)
 		}
-
-		if err := os.WriteFile(dstPath, data, 0755); err != nil {
-			slog.Warn("Ошибка записи файла", "file", dstPath, "error", err)
-			continue
-		}
-
-		copiedCount++
 	}
-
-	slog.Debug("Файлы скопированы", "from", srcDir, "to", dstDir, "count", copiedCount)
 	return nil
 }

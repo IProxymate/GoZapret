@@ -8,7 +8,6 @@ var (
 	ErrStrategyNotFound      = errors.New("стратегия не найдена")
 	ErrNoStrategiesFound     = errors.New("стратегии не найдены")
 	ErrAssetsPathInvalid     = errors.New("некорректный путь к ресурсам")
-	ErrWinwsNotFound         = errors.New("winws.exe не найден")
 	ErrBatFileNotFound       = errors.New("bat файл не найден")
 	ErrBatFileParseFailed    = errors.New("ошибка парсинга bat файла")
 	ErrProcessAlreadyRunning = errors.New("процесс уже запущен")

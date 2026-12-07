@@ -47,30 +47,22 @@ func (p *BatParser) extractWinwsArgs(content string) ([]string, error) {
 			continue
 		}
 
-		if strings.Contains(line, "winws.exe") && strings.HasPrefix(strings.ToLower(line), "start ") {
-			foundWinws = true
-			argPart := p.extractArgsFromLine(line)
-			if argPart != "" {
-				// Убираем символ переноса строки bat-файла (^), как и для продолжающих строк
-				argPart = strings.TrimSuffix(argPart, "^")
-				argPart = strings.TrimSpace(argPart)
-				if argPart != "" {
-					commandLines = append(commandLines, argPart)
-				}
+		if !foundWinws {
+			if !strings.HasPrefix(strings.ToLower(line), "start ") {
+				continue
 			}
-			continue
+			index := strings.Index(strings.ToLower(line), domain.WinwsExecutable)
+			if index < 0 {
+				continue
+			}
+			line = strings.TrimPrefix(line[index+len(domain.WinwsExecutable):], "\"")
+			foundWinws = true
 		}
 
-		if foundWinws {
-			cleanLine := strings.TrimSuffix(line, "^")
-			cleanLine = strings.TrimSpace(cleanLine)
-			if cleanLine != "" {
-				commandLines = append(commandLines, cleanLine)
-			}
-
-			if !strings.HasSuffix(line, "^") {
-				break
-			}
+		continued := strings.HasSuffix(line, "^")
+		commandLines = append(commandLines, strings.TrimSpace(strings.TrimSuffix(line, "^")))
+		if !continued {
+			break
 		}
 	}
 
@@ -100,25 +92,4 @@ func (p *BatParser) unescapeBatSequences(s string) string {
 	s = strings.ReplaceAll(s, "^>", ">")
 	s = strings.ReplaceAll(s, placeholder, "^")
 	return s
-}
-
-// extractArgsFromLine извлекает аргументы из строки с winws.exe
-func (p *BatParser) extractArgsFromLine(line string) string {
-	winwsIndex := strings.Index(line, "winws.exe\"")
-	if winwsIndex != -1 {
-		argStart := winwsIndex + len("winws.exe\"")
-		if argStart < len(line) {
-			return strings.TrimLeft(line[argStart:], " \t")
-		}
-	}
-
-	winwsIdx := strings.Index(line, "winws.exe")
-	if winwsIdx != -1 {
-		argStart := winwsIdx + len("winws.exe")
-		if argStart < len(line) {
-			return strings.TrimLeft(line[argStart:], " \t")
-		}
-	}
-
-	return ""
 }

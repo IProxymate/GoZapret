@@ -31,11 +31,6 @@ func (l *Loader) LoadFromPath(assetsPath domain.AssetsPath) ([]domain.Strategy, 
 		return []domain.Strategy{}, err
 	}
 
-	if !assetsPath.HasWinws() {
-		slog.Error("winws.exe не найден в указанном пути", "path", assetsPath)
-		return []domain.Strategy{}, domain.ErrWinwsNotFound
-	}
-
 	files, err := os.ReadDir(assetsPath.String())
 	if err != nil {
 		slog.Error("Ошибка чтения директории", "path", assetsPath, "error", err)
