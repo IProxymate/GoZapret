@@ -2,6 +2,12 @@ package ui
 
 import (
 	"fmt"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
+	"github.com/IProxymate/GoZapret/internal/services/process"
+	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/IProxymate/GoZapret/internal/app"
 	"github.com/IProxymate/GoZapret/internal/domain"
@@ -15,17 +21,13 @@ import (
 
 // MainView представляет главный вид приложения
 type MainView struct {
-	app      *app.App
-	helpView *HelpView
+	app             *app.App
+	helpView        *HelpView
+	profileButtons  *fyne.Container
+	profileRevision uint64
 
 	// Флаг завершения инициализации UI
 	uiInitialized bool
-
-	// Виджет выбора стратегии для обновления извне
-	strategySelect *widget.Select
-
-	// Кнопка выбора стратегии (показывает текущую выбранную)
-	strategyButton *widget.Button
 }
 
 // NewMainView создает новый главный вид
@@ -45,31 +47,24 @@ func (v *MainView) restartCurrentStrategyIfRunning() {
 
 // Build строит UI главного вида
 func (v *MainView) Build() fyne.CanvasObject {
-	// Создаем меню
-	mainMenu := v.buildMenu()
-	v.app.Window.SetMainMenu(mainMenu)
-
-	// Статус
-	statusLabel := widget.NewLabelWithData(v.app.State.StatusText)
-	statusLabel.Importance = widget.MediumImportance
-	statusCard := widget.NewCard("Статус", "", statusLabel)
-
-	// Управление
-	controlCard := v.buildControlCard()
-
-	// Дополнительно
-	additionalCard := v.buildAdditionalCard()
-
-	// Информация
-	infoCard := v.buildInfoCard()
-
-	// Главный контейнер
-	content := container.NewVBox(
-		statusCard,
-		controlCard,
-		additionalCard,
-		infoCard,
-	)
+	status := widget.NewLabelWithData(v.app.State.StatusText)
+	selected := widget.NewLabelWithData(v.app.State.SelectedStrategy)
+	selected.TextStyle = fyne.TextStyle{Bold: true}
+	choose := widget.NewButtonWithIcon("Выбрать…", theme.SearchIcon(), v.chooseStrategy)
+	v.app.Window.SetMainMenu(v.buildMenu())
+	game, ipset := v.createGameFilterSelect(), v.createIpsetSelect()
+	v.app.State.Testing.AddListener(binding.NewDataListener(func() {
+		if testing, _ := v.app.State.Testing.Get(); testing {
+			choose.Disable()
+			game.Disable()
+			ipset.Disable()
+		} else {
+			choose.Enable()
+			game.Enable()
+			ipset.Enable()
+		}
+	}))
+	content := mainPanel(status, v.profileBar(), selected, choose, game, ipset, v.createControlButtons())
 
 	// Устанавливаем флаг после полной инициализации UI
 	// чтобы дать время всем биндингам стабилизироваться
@@ -79,217 +74,123 @@ func (v *MainView) Build() fyne.CanvasObject {
 		})
 	}()
 
-	return container.NewPadded(content)
+	return withHints(content)
 }
 
-// buildMenu создает главное меню
+func listMenu(name string, include, exclude func()) *fyne.MenuItem {
+	item := fyne.NewMenuItem(name, nil)
+	item.ChildMenu = fyne.NewMenu(name, fyne.NewMenuItem("Включения", include), fyne.NewMenuItem("Исключения", exclude))
+	return item
+}
+
 func (v *MainView) buildMenu() *fyne.MainMenu {
-	// Меню "Файл"
-	fileMenu := fyne.NewMenu("Файл",
-		fyne.NewMenuItem("Настройки", v.showSettings),
+	item := fyne.NewMenuItem
+	strategies := item("Стратегии", nil)
+	strategies.ChildMenu = v.strategyMenu()
+	return fyne.NewMainMenu(
+		fyne.NewMenu("Файл", item("Настройки…", v.showSettings), item("Профили…", v.showProfiles), item("Перечитать стратегии", v.reloadStrategies)),
+		fyne.NewMenu("Списки", listMenu("Домены", v.showIncludedDomains, v.showExcludedDomains),
+			listMenu("Подсети", v.showCustomIpset, func() {
+				NewIpsetListView(v.app, filepath.Join(v.app.Services.Config.GetHostsDir(), "ipset-exclusions.txt"), "Исключённые подсети").Show()
+			}), fyne.NewMenuItemSeparator(), item("Файл hosts", v.showHostsEditor)),
+		fyne.NewMenu("Инструменты", strategies, fyne.NewMenuItemSeparator(),
+			item("Диагностика системы…", v.runDiagnostics), item("Проверка соединения и подбор стратегии…", v.showDomainCheck),
+			item("Монитор подключений…", v.showAppMonitor), fyne.NewMenuItemSeparator(), item("Очистить кэш Discord…", v.clearCache)),
+		fyne.NewMenu("Обновления", item("Проверить обновления приложения и ресурсов…", v.helpView.CheckAllUpdates), item("Обновить список IPSet…", v.helpView.UpdateIpsetList)),
+		fyne.NewMenu("Помощь", item("О программе…", v.helpView.ShowAbout)),
 	)
-
-	// Меню "Списки"
-	listsMenu := fyne.NewMenu("Списки",
-		fyne.NewMenuItem("Включенные домены", v.showIncludedDomains),
-		fyne.NewMenuItem("Исключенные домены", v.showExcludedDomains),
-		fyne.NewMenuItemSeparator(),
-		fyne.NewMenuItem("Пользовательские подсети (IPset)", v.showCustomIpset),
-	)
-
-	// Меню "Инструменты"
-	toolsMenu := fyne.NewMenu("Инструменты",
-		fyne.NewMenuItem("Проверить домен", v.showDomainCheck),
-		fyne.NewMenuItem("Мониторинг приложения", v.showAppMonitor),
-		fyne.NewMenuItemSeparator(),
-		fyne.NewMenuItem("Редактор hosts", v.showHostsEditor),
-	)
-
-	// Меню "Помощь"
-	helpMenu := fyne.NewMenu("Помощь",
-		fyne.NewMenuItem("Проверить обновления", v.helpView.CheckAllUpdates),
-		fyne.NewMenuItemSeparator(),
-		fyne.NewMenuItem("О программе", v.helpView.ShowAbout),
-	)
-
-	return fyne.NewMainMenu(fileMenu, listsMenu, toolsMenu, helpMenu)
 }
 
-// buildControlCard создает карточку управления
-func (v *MainView) buildControlCard() *widget.Card {
-	// Создаем компоненты
-	strategyButton := v.createStrategyButton()
-	gameFilterSelect := v.createGameFilterSelect()
-	ipsetSelect := v.createIpsetSelect()
-	buttonContainer := v.createControlButtons()
-
-	// Контейнер для фильтров
-	filterContainer := container.NewCenter(
-		container.NewHBox(
-			widget.NewLabel("Game Filter:"),
-			gameFilterSelect,
-			widget.NewLabel("Режим IPset:"),
-			ipsetSelect,
-		),
-	)
-
-	// Основной контент карточки
-	content := container.NewVBox(
-		strategyButton,
-		filterContainer, // centered filter container with padding
-		widget.NewLabel(""),
-		buttonContainer,
-	)
-
-	return widget.NewCard("Управление", "", content)
+func mainPanel(status, profiles, selected, choose, gameFilter, ipset, actions fyne.CanvasObject) fyne.CanvasObject {
+	strategy := container.NewBorder(nil, nil, nil, choose, selected)
+	fields := container.NewGridWithColumns(2,
+		container.New(layout.NewCustomPaddedLayout(0, 0, 0, 8), container.NewVBox(widget.NewLabel("Game Filter"), gameFilter)),
+		container.New(layout.NewCustomPaddedLayout(0, 0, 8, 0), container.NewVBox(widget.NewLabel("IPSet"), ipset)))
+	filters := widget.NewCard("Фильтры трафика", "", container.New(layout.NewCustomPaddedLayout(4, 10, 8, 8), fields))
+	body := container.New(layout.NewCustomPaddedVBoxLayout(16),
+		status, widget.NewSeparator(), profiles,
+		container.NewVBox(widget.NewLabelWithStyle("Стратегия", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), strategy),
+		filters)
+	footer := container.New(layout.NewCustomPaddedLayout(18, 0, 0, 0), actions)
+	return container.New(layout.NewCustomPaddedLayout(18, 20, 24, 24), container.NewBorder(nil, footer, nil, nil, body))
 }
 
-// createStrategyButton создает кнопку для выбора стратегии
-func (v *MainView) createStrategyButton() *widget.Button {
-	// Получаем текущую выбранную стратегию
-	selected, _ := v.app.State.SelectedStrategy.Get()
-	buttonText := "Выбрать стратегию..."
-	if selected != "" {
-		buttonText = fmt.Sprintf("Стратегия: %s", selected)
-	}
-
-	v.strategyButton = widget.NewButton(buttonText, func() {
-		v.showStrategySelectionDialog()
-	})
-
-	// Привязываем обновление текста кнопки к изменению выбранной стратегии
-	v.app.State.SelectedStrategy.AddListener(binding.NewDataListener(func() {
-		selected, _ := v.app.State.SelectedStrategy.Get()
-		if v.strategyButton != nil {
-			if selected != "" {
-				v.strategyButton.SetText(fmt.Sprintf("Стратегия: %s", selected))
-			} else {
-				v.strategyButton.SetText("Выбрать стратегию...")
-			}
-		}
-	}))
-
-	return v.strategyButton
-}
-
-// showStrategySelectionDialog показывает диалог выбора стратегии
-func (v *MainView) showStrategySelectionDialog() {
-	// Получаем список стратегий
+// chooseStrategy groups the package variants and keeps the original BAT name for launch.
+func (v *MainView) chooseStrategy() {
 	items, _ := v.app.State.Strategies.Get()
-	if items == nil || len(items) == 0 {
-		dialog.ShowInformation("Нет стратегий", "Список стратегий пуст. Пожалуйста, укажите путь к ресурсам.", v.app.Window)
-		return
-	}
-
-	// Получаем текущую выбранную стратегию
-	currentSelected, _ := v.app.State.SelectedStrategy.Get()
-	tempSelected := currentSelected
-
-	// Создаем список для выбора
-	strategyList := widget.NewList(
-		func() int {
-			return len(items)
-		},
-		func() fyne.CanvasObject {
-			return widget.NewLabel("template strategy name")
-		},
-		func(id widget.ListItemID, obj fyne.CanvasObject) {
-			label := obj.(*widget.Label)
-			if id < len(items) {
-				label.SetText(items[id])
+	current, _ := v.app.State.SelectedStrategy.Get()
+	search := widget.NewEntry()
+	search.SetPlaceHolder("Поиск по названию стратегии")
+	groups := container.NewVBox()
+	scroll := container.NewVScroll(groups)
+	scroll.SetMinSize(fyne.NewSize(440, 280))
+	picker := dialog.NewCustom("Выбор стратегии", "Закрыть", container.NewBorder(search, nil, nil, nil, scroll), v.app.Window)
+	render := func(query string) {
+		groups.RemoveAll()
+		query = strings.ToLower(strings.TrimSpace(query))
+		for _, family := range []string{"Мои стратегии", "Основные", "FAKE TLS AUTO", "SIMPLE FAKE"} {
+			var names []string
+			for _, name := range items {
+				category := "Основные"
+				if st, err := v.app.Services.Strategy.GetByName(domain.StrategyName(name)); err == nil && st.Custom != nil {
+					category = "Мои стратегии"
+				} else if strings.Contains(name, "FAKE TLS AUTO") {
+					category = "FAKE TLS AUTO"
+				} else if strings.Contains(name, "SIMPLE FAKE") {
+					category = "SIMPLE FAKE"
+				}
+				if category == family && strings.Contains(strings.ToLower(name), query) {
+					names = append(names, name)
+				}
 			}
-		},
-	)
-
-	// Устанавливаем начальный выбор
-	for i, item := range items {
-		if item == currentSelected {
-			strategyList.Select(i)
-			break
+			if len(names) == 0 {
+				continue
+			}
+			sort.Slice(names, func(i, j int) bool {
+				if len(names[i]) != len(names[j]) {
+					return len(names[i]) < len(names[j])
+				}
+				return names[i] < names[j]
+			})
+			grid := container.NewGridWithColumns(4)
+			for _, name := range names {
+				label := strings.TrimSuffix(strings.TrimPrefix(name, "general ("), ")")
+				if family == "Мои стратегии" {
+					label = name
+				} else if family != "Основные" {
+					label = strings.TrimSpace(strings.TrimPrefix(label, family))
+					if label == "" {
+						label = "general"
+					}
+				}
+				btn := widget.NewButton(label, func() {
+					if current != name {
+						if err := v.app.Services.Config.SetLastStrategyName(domain.StrategyName(name)); err != nil {
+							dialog.ShowError(err, v.app.Window)
+							return
+						}
+						v.app.State.SelectedStrategy.Set(name)
+						v.restartCurrentStrategyIfRunning()
+					}
+					picker.Hide()
+				})
+				if name == current {
+					btn.Importance = widget.HighImportance
+				}
+				grid.Add(btn)
+			}
+			groups.Add(widget.NewLabelWithStyle(family, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+			groups.Add(grid)
 		}
-	}
-
-	// Обработчик выбора элемента
-	strategyList.OnSelected = func(id widget.ListItemID) {
-		if id < len(items) {
-			tempSelected = items[id]
+		if len(groups.Objects) == 0 {
+			groups.Add(widget.NewLabel("Стратегии не найдены"))
 		}
+		groups.Refresh()
 	}
-
-	// Создаем контейнер со списком
-	listContainer := container.NewScroll(strategyList)
-	listContainer.SetMinSize(fyne.NewSize(400, 300))
-
-	// Создаем диалог с кнопками
-	var customDialog dialog.Dialog
-
-	applyButton := widget.NewButton("Применить", func() {
-		if tempSelected != "" && tempSelected != currentSelected {
-			// Применяем выбор
-			v.app.State.SelectedStrategy.Set(tempSelected)
-			v.app.Services.Config.SetLastStrategyName(domain.StrategyName(tempSelected))
-
-			// Перезапускаем стратегию, если процесс запущен
-			v.restartCurrentStrategyIfRunning()
-		}
-		customDialog.Hide()
-	})
-	applyButton.Importance = widget.HighImportance
-
-	cancelButton := widget.NewButton("Отменить", func() {
-		customDialog.Hide()
-	})
-
-	buttonContainer := container.NewGridWithColumns(2, applyButton, cancelButton)
-
-	content := container.NewBorder(
-		widget.NewLabel("Выберите стратегию из списка:"),
-		buttonContainer,
-		nil,
-		nil,
-		listContainer,
-	)
-
-	customDialog = dialog.NewCustomWithoutButtons("Выбор стратегии", content, v.app.Window)
-	customDialog.Resize(fyne.NewSize(450, 400))
-	customDialog.Show()
-}
-
-// UpdateStrategyOptions обновляет список стратегий в виджете (вызывается из App)
-func (v *MainView) UpdateStrategyOptions(items []string, selectedStrategy string) {
-	v.app.Logger.Debug("UpdateStrategyOptions: обновление виджета", "count", len(items), "selected", selectedStrategy)
-
-	// Проверяем, существует ли выбранная стратегия в новом списке
-	found := false
-	for _, item := range items {
-		if item == selectedStrategy {
-			found = true
-			break
-		}
-	}
-
-	finalSelected := selectedStrategy
-	if !found && len(items) > 0 {
-		finalSelected = items[0]
-	}
-
-	// Обновляем кнопку выбора стратегии
-	if v.strategyButton != nil {
-		if finalSelected != "" {
-			v.strategyButton.SetText(fmt.Sprintf("Стратегия: %s", finalSelected))
-		} else {
-			v.strategyButton.SetText("Выбрать стратегию...")
-		}
-	}
-
-	// Обновляем Select для обратной совместимости
-	if v.strategySelect != nil {
-		v.strategySelect.Options = items
-		if finalSelected != "" {
-			v.strategySelect.SetSelected(finalSelected)
-		}
-		v.strategySelect.Refresh()
-	}
+	search.OnChanged = render
+	render("")
+	picker.Show()
+	v.app.Window.Canvas().Focus(search)
 }
 
 // createGameFilterSelect создает выпадающий список для выбора режима Game Filter
@@ -324,7 +225,13 @@ func (v *MainView) createGameFilterSelect() *widget.Select {
 		}
 
 		// Сохраняем новое значение в конфиг
-		v.app.Services.Config.SetGameFilterMode(mode)
+		if v.app.Services.Config.GetGameFilterMode() == mode {
+			return
+		}
+		if err := v.app.Services.Config.SetGameFilterMode(mode); err != nil {
+			dialog.ShowError(err, v.app.Window)
+			return
+		}
 		v.app.State.GameFilterMode.Set(mode)
 
 		// Перезапускаем стратегию, если процесс запущен
@@ -359,15 +266,23 @@ func (v *MainView) createIpsetSelect() *widget.Select {
 		}
 
 		// Сохраняем новое значение в конфиг
-		v.app.State.IpsetMode.Set(mode)
-		v.app.Services.Config.SetIpsetMode(mode)
-
-		// Обновляем файл ipset при изменении режима
-		workingDir := v.app.Services.Config.GetWorkingDir()
-		if workingDir != "" {
-			v.app.Services.Ipset.UpdateIpsetFile(workingDir, mode)
+		cfg := v.app.Services.Config
+		old := cfg.GetIpsetMode()
+		if old == mode {
+			return
 		}
-
+		if err := cfg.SetIpsetMode(mode); err != nil {
+			dialog.ShowError(err, v.app.Window)
+			return
+		}
+		if dir := cfg.GetWorkingDir(); dir != "" {
+			if err := v.app.Services.Ipset.UpdateIpsetFile(dir, mode); err != nil {
+				_ = cfg.SetIpsetMode(old)
+				dialog.ShowError(err, v.app.Window)
+				return
+			}
+		}
+		v.app.State.IpsetMode.Set(mode)
 		// Перезапускаем стратегию, если процесс запущен
 		v.restartCurrentStrategyIfRunning()
 	})
@@ -389,72 +304,76 @@ func (v *MainView) createIpsetSelect() *widget.Select {
 
 // createControlButtons создает кнопки управления
 func (v *MainView) createControlButtons() fyne.CanvasObject {
-	startButton := widget.NewButton("Запустить", v.handleStart)
-	startButton.Importance = widget.HighImportance
-
-	stopButton := widget.NewButton("Остановить", v.handleStop)
-	stopButton.Importance = widget.DangerImportance
-
-	// Контейнер для кнопок - всегда показываем обе кнопки
-	buttonContainer := container.NewGridWithColumns(2, startButton, stopButton)
-
-	// Динамически включаем/отключаем кнопки в зависимости от состояния
-	v.app.State.IsRunning.AddListener(binding.NewDataListener(func() {
-		running, _ := v.app.State.IsRunning.Get()
-		if running {
-			startButton.Disable()
-			stopButton.Enable()
-		} else {
-			startButton.Enable()
-			stopButton.Disable()
+	start := widget.NewButton("Запустить", v.handleStart)
+	start.Importance = widget.SuccessImportance
+	stop := widget.NewButton("Остановить", v.handleStop)
+	stop.Importance = widget.DangerImportance
+	refresh := func() {
+		stop.SetText("Остановить")
+		stop.OnTapped = v.handleStop
+		if testing, _ := v.app.State.Testing.Get(); testing {
+			start.Disable()
+			stop.SetText("Прервать тест без перезапуска")
+			stop.Enable()
+			return
 		}
-	}))
-
-	// Инициализируем начальное состояние кнопок
-	running, _ := v.app.State.IsRunning.Get()
-	if running {
-		startButton.Disable()
-		stopButton.Enable()
-	} else {
-		startButton.Enable()
-		stopButton.Disable()
+		if v.app.Services.Process.IsRunning() {
+			start.Disable()
+			stop.Enable()
+			return
+		}
+		pid, err := process.NewWindowsProcessMonitor().FindWinws()
+		if err != nil {
+			start.Disable()
+			stop.Disable()
+			return
+		}
+		if pid != 0 {
+			start.Disable()
+			stop.SetText(fmt.Sprintf("Остановить внешний (PID %d)", pid))
+			stop.OnTapped = v.stopExternal
+			stop.Enable()
+			return
+		}
+		stop.Disable()
+		selected, _ := v.app.State.SelectedStrategy.Get()
+		if selected == "" {
+			start.Disable()
+		} else {
+			start.Enable()
+		}
 	}
-
-	return buttonContainer
+	v.app.State.SelectedStrategy.AddListener(binding.NewDataListener(refresh))
+	v.app.State.StatusText.AddListener(binding.NewDataListener(refresh))
+	v.app.State.IsRunning.AddListener(binding.NewDataListener(refresh))
+	v.app.State.Testing.AddListener(binding.NewDataListener(refresh))
+	refresh()
+	return container.NewGridWithColumns(2, start, stop)
 }
 
-// buildAdditionalCard создает карточку дополнительных функций
-func (v *MainView) buildAdditionalCard() *widget.Card {
-	diagButton := widget.NewButton("Диагностика", v.runDiagnostics)
-	clearCacheButton := widget.NewButton("Очистить кэш Discord", v.clearCache)
-	reloadStrategiesButton := widget.NewButton("Перечитать список стратегий", v.reloadStrategies)
-
-	content := container.NewGridWithColumns(3, diagButton, clearCacheButton, reloadStrategiesButton)
-	return widget.NewCard("Дополнительно", "", content)
-}
-
-// buildInfoCard создает информационную карточку
-func (v *MainView) buildInfoCard() *widget.Card {
-	// Создаем функцию для генерации текста с актуальной версией
-	getInfoText := func() string {
-		version, _ := v.app.State.Version.Get()
-		return fmt.Sprintf(`**Zapret GUI** - Графический интерфейс для winws
-
-**Версия:** %s
-
-✅ Приложение готово к работе
-`, version)
+func (v *MainView) stopExternal() {
+	if v.app.Services.Process.IsRunning() {
+		v.app.UpdateStatus()
+		return
 	}
-
-	infoLabel := widget.NewRichTextFromMarkdown(getInfoText())
-
-	// Добавляем слушатель для обновления текста при изменении версии
-	v.app.State.Version.AddListener(binding.NewDataListener(func() {
-		infoLabel.ParseMarkdown(getInfoText())
-		infoLabel.Refresh()
-	}))
-
-	return widget.NewCard("Информация", "", infoLabel)
+	instance, err := process.NewWindowsProcessMonitor().OpenExternal()
+	if err != nil {
+		dialog.ShowError(err, v.app.Window)
+		v.app.UpdateStatus()
+		return
+	}
+	confirm := dialog.NewConfirm("Остановить внешний zapret2?", fmt.Sprintf("%s\nPID %d", instance.Path, instance.PID), func(ok bool) {
+		defer instance.Close()
+		if ok {
+			if err := instance.Stop(); err != nil {
+				dialog.ShowError(err, v.app.Window)
+			}
+		}
+		v.app.UpdateStatus()
+	}, v.app.Window)
+	confirm.SetConfirmText("Остановить")
+	confirm.SetDismissText("Отмена")
+	confirm.Show()
 }
 
 // handleStart обрабатывает запуск стратегии
@@ -472,13 +391,16 @@ func (v *MainView) handleStart() {
 	strategyName, _ := v.app.State.SelectedStrategy.Get()
 	gameFilterMode, _ := v.app.State.GameFilterMode.Get()
 
-	// Запускаем через контроллер (статус обновится автоматически через EventBus)
-	err := v.app.Services.StrategyController.StartStrategy(strategyName, gameFilterMode)
-	if err != nil {
-		dialog.ShowError(err, v.app.Window)
-		return
-	}
-
+	// Запускаем через контроллер в фоне: старт проверяет, что winws действительно
+	// поднялся, и при необходимости повторяет попытку — UI блокировать нельзя.
+	// Статус обновится автоматически через EventBus.
+	go func() {
+		if err := v.app.Services.StrategyController.StartStrategy(strategyName, gameFilterMode); err != nil {
+			fyne.Do(func() {
+				dialog.ShowError(err, v.app.Window)
+			})
+		}
+	}()
 }
 
 // handleStop обрабатывает остановку процесса
@@ -510,6 +432,12 @@ func (v *MainView) runDiagnostics() {
 	// Запускаем диагностику в горутине
 	go func() {
 		results := v.app.Services.Diagnostics.RunAll()
+		pkg := &domain.DiagnosticResult{Name: "Комплект zapret2", Success: true, Message: "OK", Details: map[string]interface{}{}}
+		if err := v.app.Services.Config.GetAssetsPath().Validate(); err != nil {
+			pkg.Success = false
+			pkg.Message = err.Error()
+		}
+		results = append([]*domain.DiagnosticResult{pkg}, results...)
 
 		// Закрываем прогресс и показываем результаты
 		fyne.Do(func() {

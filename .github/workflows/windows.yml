@@ -1,0 +1,25 @@
+name: Windows
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -v -coverprofile=coverage.out ./...
+      - run: go tool cover -func=coverage.out
+      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: go test -tags ci -race ./...
+      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: go test -tags ci -shuffle=on -count=20 ./internal/app ./internal/config ./internal/services/...

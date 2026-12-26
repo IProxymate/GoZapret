@@ -3,13 +3,47 @@ package process
 import (
 	"fmt"
 	"log/slog"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/IProxymate/GoZapret/internal/domain"
 )
+
+const (
+	// startupFailureWindow — падение в этом окне после старта считаем неудачным
+	// запуском: WinDivert отваливается в первые доли секунды.
+	startupFailureWindow = 2 * time.Second
+	// maxStartAttempts — число попыток запуска при транзиентной ошибке WinDivert.
+	maxStartAttempts = 5
+	// driverSettleDelay — пауза после исчезновения winws.exe из системы: ядро
+	// освобождает WFP-объекты WinDivert уже после завершения процесса.
+	driverSettleDelay = time.Second
+)
+
+// transientDriverErrorMarkers — признаки FWP_E_IN_USE (0x8032000A): WFP-объекты
+// предыдущего экземпляра WinDivert ещё не освобождены ядром. Ошибка временная,
+// запуск нужно просто повторить.
+var transientDriverErrorMarkers = []string{
+	"referenced by other objects",
+	"ссылаются другие объекты",
+}
+
+// launchOutcome — результат завершения запущенного процесса winws
+type launchOutcome struct {
+	err    error
+	stderr string
+	// stopped — процесс завершён по нашему запросу или системой, это не ошибка
+	stopped bool
+}
+
+// launch — один запущенный экземпляр winws и канал его завершения
+type launch struct {
+	result    *StartResult
+	startedAt time.Time
+	done      chan launchOutcome
+}
 
 // AdminChecker интерфейс для проверки прав администратора
 type AdminChecker interface {
@@ -21,6 +55,8 @@ type ErrorCallback func(strategyName string, errorMsg string)
 
 // Manager координирует работу с процессами
 type Manager struct {
+	exited         chan struct{}
+	retry          chan struct{}
 	mu             sync.Mutex
 	currentProcess *domain.ProcessInfo
 	executor       *ProcessExecutor
@@ -70,7 +106,7 @@ func (m *Manager) StartStrategy(strategy *domain.Strategy, assetsPath domain.Ass
 		return domain.ErrAdminRightsRequired
 	}
 
-	if m.IsRunning() {
+	if m.IsRunning() || m.monitor.IsWinwsRunning() {
 		slog.Warn("Попытка запуска стратегии при уже запущенном процессе")
 		return domain.ErrProcessAlreadyRunning
 	}
@@ -82,83 +118,193 @@ func (m *Manager) StartStrategy(strategy *domain.Strategy, assetsPath domain.Ass
 		return fmt.Errorf("рабочая директория не подготовлена, необходимо сначала задать путь к ресурсам")
 	}
 
-	// Парсим bat файл
-	slog.Debug("Парсинг bat файла", "file", strategy.BatFile)
-	parsedArgs, err := m.batParser.Parse(strategy.BatFile, assetsPath)
+	args, err := m.argsBuilder.Prepare(strategy, m.batParser, assetsPath, workDir, gameFilterMode)
 	if err != nil {
-		slog.Error("Ошибка парсинга bat файла", "file", strategy.BatFile, "error", err)
 		return err
 	}
 
-	// Строим финальные аргументы
-	args := m.argsBuilder.Build(parsedArgs, workDir, gameFilterMode)
+	// Запускаем процесс и возвращаем управление сразу — ждать здесь нельзя,
+	// иначе кнопка «Запуск» подвисает. За тем, поднялся ли winws на самом деле,
+	// следит superviseLaunch в фоне.
+	winwsPath := filepath.Join(workDir, domain.WinwsExecutable)
 
-	// Запускаем процесс
-	winwsPath := filepath.Join(workDir, "winws.exe")
+	m.mu.Lock()
+	if m.retry != nil || m.currentProcess != nil && m.currentProcess.Status.IsActive() {
+		m.mu.Unlock()
+		return domain.ErrProcessAlreadyRunning
+	}
+	current, err := m.spawnLocked(winwsPath, args, strategy.Name)
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	go m.superviseLaunch(current, winwsPath, args, strategy.Name)
+
+	return nil
+}
+
+// spawn запускает winws и делает его текущим процессом менеджера
+func (m *Manager) spawnLocked(winwsPath string, args []string, strategyName domain.StrategyName) (*launch, error) {
 	result, err := m.executor.Start(winwsPath, args)
 	if err != nil {
 		slog.Error("Ошибка запуска процесса", "error", err)
-		return err
+		return nil, err
 	}
 
 	// Сохраняем информацию о процессе
-	m.mu.Lock()
 	m.currentProcess = &domain.ProcessInfo{
 		PID:       domain.ProcessID(result.Cmd.Process.Pid),
-		Strategy:  strategy.Name,
+		Strategy:  strategyName,
 		StartedAt: time.Now(),
 		Status:    domain.ProcessStatusStarting,
 		Command:   result.Cmd,
 	}
-	m.mu.Unlock()
+	current := &launch{
+		result:    result,
+		startedAt: time.Now(),
+		done:      make(chan launchOutcome, 1),
+	}
 
 	// Запускаем мониторинг процесса
-	go m.monitorProcess(result)
+	exited := make(chan struct{})
+	m.exited = exited
+	go func() { defer close(exited); m.monitorProcess(result, current.done) }()
 
-	slog.Debug("Стратегия успешно запущена", "strategy", strategy.Name, "pid", result.Cmd.Process.Pid)
-	return nil
+	slog.Debug("Стратегия успешно запущена", "strategy", strategyName, "pid", result.Cmd.Process.Pid)
+	return current, nil
+}
+
+// superviseLaunch ждёт завершения процесса и решает, что делать дальше:
+// падение сразу после старта из-за занятого WinDivert гасим повторным запуском,
+// обо всём остальном сообщаем пользователю.
+func (m *Manager) superviseLaunch(current *launch, winwsPath string, args []string, strategyName domain.StrategyName) {
+	for attempt := 1; ; attempt++ {
+		outcome := <-current.done
+		if outcome.stopped {
+			return
+		}
+
+		transient := time.Since(current.startedAt) < startupFailureWindow &&
+			isTransientDriverError(outcome.stderr)
+
+		if transient && attempt < maxStartAttempts {
+			delay := startRetryDelay(attempt)
+			slog.Warn("WinDivert занят предыдущим экземпляром, повторный запуск",
+				"strategy", strategyName, "attempt", attempt, "delay", delay)
+			m.mu.Lock()
+			if m.currentProcess == nil || m.currentProcess.Command != current.result.Cmd || m.retry == nil {
+				m.mu.Unlock()
+				return
+			}
+			cancel := m.retry
+			m.mu.Unlock()
+			select {
+			case <-cancel:
+				return
+			case <-time.After(delay):
+			}
+			m.mu.Lock()
+			if m.retry != cancel {
+				m.mu.Unlock()
+				return
+			}
+			m.retry = nil
+			if m.monitor.IsWinwsRunning() {
+				m.mu.Unlock()
+				m.reportProcessError(strategyName, "Обнаружен другой процесс winws2.exe")
+				return
+			}
+			next, err := m.spawnLocked(winwsPath, args, strategyName)
+			m.mu.Unlock()
+			if err != nil {
+				m.reportProcessError(strategyName, err.Error())
+				return
+			}
+			current = next
+			continue
+		}
+
+		m.mu.Lock()
+		if m.currentProcess == nil || m.currentProcess.Command != current.result.Cmd || m.currentProcess.Status == domain.ProcessStatusStopped {
+			m.mu.Unlock()
+			return
+		}
+		m.retry = nil
+		m.mu.Unlock()
+		message := strings.TrimSpace(outcome.stderr)
+		if message == "" && outcome.err != nil {
+			message = outcome.err.Error()
+		}
+		slog.Error("Процесс winws завершился с ошибкой",
+			"strategy", strategyName, "attempts", attempt, "error", outcome.err, "stderr", outcome.stderr)
+		m.reportProcessError(strategyName, message)
+		return
+	}
+}
+
+// reportProcessError уведомляет UI об ошибке процесса
+func (m *Manager) reportProcessError(strategyName domain.StrategyName, message string) {
+	m.mu.Lock()
+	callback := m.errorCallback
+	m.mu.Unlock()
+	if callback != nil {
+		callback(string(strategyName), message)
+	}
+}
+
+// isTransientDriverError сообщает, упал ли winws из-за того, что WFP-объекты
+// предыдущего экземпляра WinDivert ещё удерживаются ядром
+func isTransientDriverError(stderr string) bool {
+	text := strings.ToLower(stderr)
+	if !strings.Contains(text, "windivert") {
+		return false
+	}
+
+	for _, marker := range transientDriverErrorMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// startRetryDelay возвращает паузу перед повторной попыткой запуска
+func startRetryDelay(attempt int) time.Duration {
+	return time.Duration(attempt) * 500 * time.Millisecond
 }
 
 // StopProcess останавливает текущий процесс
 func (m *Manager) StopProcess() error {
-	if !m.IsRunning() {
-		if m.monitor.IsWinwsRunning() {
-			if err := m.executor.KillAllWinws(); err != nil {
-				return err
-			}
-			return nil
-		}
+	m.mu.Lock()
+	if m.retry != nil {
+		close(m.retry)
+		m.retry = nil
+		m.currentProcess.Status = domain.ProcessStatusStopped
+		m.mu.Unlock()
+		return nil
+	}
+	p := m.currentProcess
+	if p == nil || p.Command == nil || !p.Status.IsActive() {
+		m.mu.Unlock()
 		return domain.ErrProcessNotRunning
 	}
-
-	m.mu.Lock()
-	var cmd *exec.Cmd
-	if m.currentProcess != nil {
-		cmd = m.currentProcess.Command
-		m.currentProcess.Status = domain.ProcessStatusStopping
+	p.Status = domain.ProcessStatusStopping
+	exited := m.exited
+	err := m.executor.Stop(p.Command)
+	if err != nil {
+		p.Status = domain.ProcessStatusRunning
 	}
 	m.mu.Unlock()
-
-	if cmd != nil {
-		if err := m.executor.Stop(cmd); err != nil {
-			if finalErr := m.executor.KillAllWinws(); finalErr != nil {
-				return finalErr
-			}
-		}
-	} else {
-		if err := m.executor.KillAllWinws(); err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
-
-	m.mu.Lock()
-	if m.currentProcess != nil {
-		m.currentProcess.Status = domain.ProcessStatusStopped
-		m.currentProcess = nil
+	select {
+	case <-exited:
+		return nil
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("превышено время ожидания завершения winws2.exe")
 	}
-	m.mu.Unlock()
-
-	return nil
 }
 
 // IsRunning проверяет, запущен ли процесс
@@ -166,10 +312,11 @@ func (m *Manager) IsRunning() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.retry != nil {
+		return true
+	}
 	if m.currentProcess == nil {
-		isRunning := m.monitor.IsWinwsRunning()
-		slog.Debug("Результат проверки процесса winws.exe в системе", "running", isRunning)
-		return isRunning
+		return false
 	}
 
 	slog.Debug("Проверка статуса процесса", "status", m.currentProcess.Status)
@@ -204,66 +351,24 @@ func (m *Manager) GetCurrentProcess() *domain.ProcessInfo {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.currentProcess != nil && m.currentProcess.Command != nil && m.currentProcess.Command.Process != nil {
-		pid := m.currentProcess.Command.Process.Pid
-
-		if !m.monitor.IsProcessRunning(pid) {
-			m.currentProcess.Status = domain.ProcessStatusStopped
-		} else {
-			// Убедимся, что статус running, если процесс действительно запущен
-			if m.currentProcess.Status == domain.ProcessStatusStarting {
-				m.currentProcess.Status = domain.ProcessStatusRunning
-			}
-		}
-	} else if m.currentProcess == nil {
-		// Если внутреннее состояние отсутствует, но процесс запущен в системе
-		if m.monitor.IsWinwsRunning() {
-			slog.Debug("Процесс winws.exe запущен в системе, но отсутствует внутреннее состояние")
-			return &domain.ProcessInfo{
-				PID:       0,
-				Strategy:  "",
-				StartedAt: time.Time{},
-				Status:    domain.ProcessStatusRunning,
-				Command:   nil,
-			}
-		}
+	if m.currentProcess == nil {
+		return nil
 	}
-	return m.currentProcess
+	snapshot := *m.currentProcess
+	if m.retry != nil {
+		snapshot.Status = domain.ProcessStatusStarting
+	}
+	return &snapshot
 }
 
 // RestartStrategy перезапускает стратегию
 func (m *Manager) RestartStrategy(strategy *domain.Strategy, assetsPath domain.AssetsPath, gameFilterMode domain.GameFilterMode) error {
-	// Останавливаем процесс, если он запущен (проверяем и внутреннее состояние, и системный процесс)
-	if m.IsRunning() || m.monitor.IsWinwsRunning() {
-		if err := m.StopProcess(); err != nil && err != domain.ErrProcessNotRunning {
-			return fmt.Errorf("ошибка остановки текущего процесса: %w", err)
+	if m.IsRunning() {
+		if err := m.StopProcess(); err != nil {
+			return err
 		}
-
-		// Ждём фактического завершения процесса в системе
-		maxWaitTime := 5 * time.Second
-		checkInterval := 100 * time.Millisecond
-		waited := time.Duration(0)
-
-		for m.monitor.IsWinwsRunning() && waited < maxWaitTime {
-			time.Sleep(checkInterval)
-			waited += checkInterval
-		}
-
-		// Если процесс всё ещё запущен после ожидания, принудительно убиваем
-		if m.monitor.IsWinwsRunning() {
-			slog.Warn("Процесс не завершился за отведённое время, принудительное завершение")
-			if err := m.executor.KillAllWinws(); err != nil {
-				return fmt.Errorf("ошибка принудительного завершения процесса: %w", err)
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
+		time.Sleep(driverSettleDelay)
 	}
-
-	// Сбрасываем внутреннее состояние
-	m.mu.Lock()
-	m.currentProcess = nil
-	m.mu.Unlock()
-
 	if err := m.StartStrategy(strategy, assetsPath, gameFilterMode); err != nil {
 		return fmt.Errorf("ошибка запуска стратегии: %w", err)
 	}
@@ -278,6 +383,8 @@ func (m *Manager) IsWinwsProcessRunning() bool {
 
 // SetErrorCallback устанавливает callback для уведомления об ошибках процесса
 func (m *Manager) SetErrorCallback(callback ErrorCallback) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.errorCallback = callback
 }
 
@@ -332,53 +439,61 @@ func (m *Manager) isSystemShutdownError(err error) bool {
 	return false
 }
 
-// monitorProcess мониторит процесс в отдельной горутине
-func (m *Manager) monitorProcess(result *StartResult) {
+// monitorProcess мониторит процесс в отдельной горутине и отдаёт результат
+// завершения в done (буферизованный канал). Решение, показывать ли ошибку
+// пользователю, принимает superviseLaunch.
+func (m *Manager) monitorProcess(result *StartResult, done chan<- launchOutcome) {
 	err := result.Cmd.Wait()
+	stderrOutput := result.Stderr.String()
 
 	m.mu.Lock()
-	if m.currentProcess != nil {
-		if err != nil {
-			// Если процесс был остановлен нами (StopProcess/RestartStrategy),
-			// статус уже Stopping — это не ошибка
-			if m.currentProcess.Status == domain.ProcessStatusStopping {
-				slog.Debug("Процесс winws завершён по запросу пользователя", "exit_code", err.Error())
-				m.currentProcess.Status = domain.ProcessStatusStopped
-				m.mu.Unlock()
-				return
-			}
 
-			// Проверяем, является ли это системным завершением (не ошибкой)
-			if m.isSystemShutdownError(err) {
-				slog.Debug("Процесс winws завершён системой (выход из системы/перезагрузка/спящий режим)", "exit_code", err.Error())
-				m.currentProcess.Status = domain.ProcessStatusStopped
-				m.mu.Unlock()
-				return
-			}
+	// Процесс мог быть уже замещён следующим запуском — тогда чужое состояние не трогаем
+	proc := m.currentProcess
+	if proc == nil || proc.Command != result.Cmd {
+		m.mu.Unlock()
+		slog.Debug("Завершился неактуальный процесс winws, состояние не меняем",
+			"pid", result.Cmd.Process.Pid, "exit_code", err)
+		done <- launchOutcome{err: err, stderr: stderrOutput, stopped: true}
+		return
+	}
 
-			m.currentProcess.Status = domain.ProcessStatusFailed
+	if err == nil {
+		proc.Status = domain.ProcessStatusStopped
+		m.mu.Unlock()
+		done <- launchOutcome{stopped: true}
+		return
+	}
 
-			// Получаем вывод stderr
-			stderrOutput := result.Stderr.String()
-			if stderrOutput != "" {
-				m.currentProcess.LastError = stderrOutput
-				slog.Error("Процесс winws завершился с ошибкой", "error", err, "stderr", stderrOutput)
-			} else {
-				m.currentProcess.LastError = err.Error()
-				slog.Error("Процесс winws завершился с ошибкой", "error", err)
-			}
+	// Если процесс был остановлен нами (StopProcess/RestartStrategy),
+	// статус уже Stopping — это не ошибка
+	if proc.Status == domain.ProcessStatusStopping {
+		slog.Debug("Процесс winws завершён по запросу пользователя", "exit_code", err.Error())
+		proc.Status = domain.ProcessStatusStopped
+		m.mu.Unlock()
+		done <- launchOutcome{err: err, stderr: stderrOutput, stopped: true}
+		return
+	}
 
-			// Вызываем callback для уведомления UI
-			if m.errorCallback != nil {
-				errorMsg := m.currentProcess.LastError
-				strategyName := string(m.currentProcess.Strategy)
-				m.mu.Unlock()
-				go m.errorCallback(strategyName, errorMsg)
-				return
-			}
-		} else {
-			m.currentProcess.Status = domain.ProcessStatusStopped
-		}
+	// Проверяем, является ли это системным завершением (не ошибкой)
+	if m.isSystemShutdownError(err) {
+		slog.Debug("Процесс winws завершён системой (выход из системы/перезагрузка/спящий режим)", "exit_code", err.Error())
+		proc.Status = domain.ProcessStatusStopped
+		m.mu.Unlock()
+		done <- launchOutcome{err: err, stderr: stderrOutput, stopped: true}
+		return
+	}
+
+	proc.Status = domain.ProcessStatusFailed
+	if time.Since(proc.StartedAt) < startupFailureWindow && isTransientDriverError(stderrOutput) {
+		m.retry = make(chan struct{})
+	}
+	if stderrOutput != "" {
+		proc.LastError = stderrOutput
+	} else {
+		proc.LastError = err.Error()
 	}
 	m.mu.Unlock()
+
+	done <- launchOutcome{err: err, stderr: stderrOutput}
 }

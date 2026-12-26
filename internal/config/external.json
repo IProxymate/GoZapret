@@ -2,7 +2,7 @@
   "repositories": {
     "gozapret": "IProxymate/GoZapret",
     "zapret_resources": "Flowseal/zapret-discord-youtube",
-    "original_zapret": "bol-van/zapret"
+    "original_zapret": "bol-van/zapret2"
   },
   "urls": {
     "ipset_list": "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt",

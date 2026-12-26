@@ -49,7 +49,7 @@ func NewServices(logger *slog.Logger, version string) *Services {
 
 	// Создаем базовые сервисы
 	adminChecker := services.NewAdminChecker()
-	strategyService := strategy.NewService()
+	strategyService := strategy.NewService(filepath.Join(filepath.Dir(configManager.GetHostsDir()), "strategies"))
 
 	// ProcessManager с зависимостями
 	processManager := process.NewManager(
@@ -95,7 +95,7 @@ func NewServices(logger *slog.Logger, version string) *Services {
 		Process:     processManager,
 		Admin:       adminChecker,
 		Diagnostics: diagnosticsService,
-		Ipset:       ipset.NewService(),
+		Ipset:       ipset.NewService(configManager.GetCustomIpsetPath()),
 		Cache:       services.NewCacheService(),
 		Autostart:   autostart.NewService(),
 		Update:      updates.NewService(config.GetExternalConfig().ZapretResourcesAPIURL()),
@@ -126,6 +126,13 @@ func (s *Services) SyncAutostart(autoStartBinding interface{ Set(bool) error }, 
 	cfg := s.Config.GetConfig()
 
 	isEnabled, err := s.Autostart.IsAutoStartEnabled()
+	if !s.Config.CanSyncAutostart() {
+		if err == nil {
+			autoStartBinding.Set(isEnabled)
+		}
+		logger.Warn("Синхронизация автозапуска пропущена после ошибки загрузки настроек")
+		return
+	}
 	if err != nil {
 		logger.Warn("Ошибка проверки состояния автозапуска", "error", err)
 		isEnabled = cfg.AutoStart
@@ -142,6 +149,8 @@ func (s *Services) SyncAutostart(autoStartBinding interface{ Set(bool) error }, 
 	case !cfg.AutoStart && isEnabled:
 		if err := s.Autostart.SetAutoStart(false); err != nil {
 			logger.Error("Ошибка отключения автозапуска при старте", "error", err)
+			autoStartBinding.Set(true)
+			return
 		}
 		autoStartBinding.Set(false)
 	default:

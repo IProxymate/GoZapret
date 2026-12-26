@@ -2,8 +2,12 @@ package config
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/IProxymate/GoZapret/internal/domain"
+	"github.com/IProxymate/GoZapret/internal/services/ipset"
 )
 
 // --- Пути к файлам (делегирование в WorkspaceManager) ---
@@ -39,13 +43,18 @@ func (m *Manager) GetAssetsPath() domain.AssetsPath {
 
 // SetAssetsPath устанавливает путь к ресурсам
 func (m *Manager) SetAssetsPath(path domain.AssetsPath) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.config.AssetsPath != path {
-		m.config.LastAssetsPath = ""
-	}
-	m.config.AssetsPath = path
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) {
+		if c.AssetsPath != path {
+			if c.Engine.YoutubeWS == "" && path != "" {
+				options, mode := packageOptions(path)
+				c.Engine = options
+				c.SetGameFilterMode(mode)
+			}
+			c.LastAssetsPath = ""
+			c.AssetsVersion = ""
+		}
+		c.AssetsPath = path
+	})
 }
 
 // --- Рабочая директория ---
@@ -59,34 +68,23 @@ func (m *Manager) GetWorkingDir() string {
 
 // SetWorkingDir устанавливает рабочую директорию
 func (m *Manager) SetWorkingDir(dir string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.WorkingDir = dir
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) { c.WorkingDir = dir })
 }
 
 // PrepareWorkingDirectory подготавливает рабочую директорию
 func (m *Manager) PrepareWorkingDirectory() error {
-	m.mu.Lock()
-	if m.config.AssetsPath == "" {
-		m.mu.Unlock()
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	c := m.GetConfig()
+	if c.AssetsPath == "" {
 		return fmt.Errorf("путь к ресурсам не задан")
 	}
-
-	workingDir := m.workspace.EnsureWorkingDir(m.config.WorkingDir)
-	m.config.WorkingDir = workingDir
-	assetsPath := m.config.AssetsPath
-	m.mu.Unlock()
-
-	// Файловые операции без блокировки
-	if err := m.workspace.PrepareWorkingDirectory(assetsPath, workingDir); err != nil {
+	c.WorkingDir = m.workspace.EnsureWorkingDir(c.WorkingDir)
+	if err := m.prepareFiles(c.AssetsPath, c.WorkingDir, c.Engine, c.IpsetMode); err != nil {
 		return err
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.LastAssetsPath = m.config.AssetsPath
-	return m.saveLocked()
+	c.LastAssetsPath = c.AssetsPath
+	return m.commit(*c)
 }
 
 // --- Стратегии ---
@@ -100,10 +98,7 @@ func (m *Manager) GetLastStrategyName() domain.StrategyName {
 
 // SetLastStrategyName устанавливает имя последней стратегии
 func (m *Manager) SetLastStrategyName(name domain.StrategyName) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.LastStrategyName = name
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) { c.LastStrategyName = name })
 }
 
 // --- Автозапуск ---
@@ -117,32 +112,22 @@ func (m *Manager) GetAutoStart() bool {
 
 // SetAutoStart устанавливает состояние автозапуска
 func (m *Manager) SetAutoStart(enabled bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.AutoStart = enabled
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) { c.AutoStart = enabled })
 }
 
 // AutostartSetter интерфейс для установки автозапуска
 type AutostartSetter interface {
 	SetAutoStart(enabled bool) error
+	IsAutoStartEnabled() (bool, error)
 }
 
 // SetAutoStartWithService устанавливает состояние автозапуска через сервис
 func (m *Manager) SetAutoStartWithService(enabled bool, autostartService AutostartSetter) error {
-	m.mu.Lock()
-	m.config.AutoStart = enabled
-	if err := m.saveLocked(); err != nil {
-		m.mu.Unlock()
-		return fmt.Errorf("ошибка сохранения настройки автозапуска: %w", err)
-	}
-	m.mu.Unlock()
-
-	if err := autostartService.SetAutoStart(enabled); err != nil {
-		return fmt.Errorf("ошибка настройки автозапуска через сервис: %w", err)
-	}
-
-	return nil
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	c := m.GetConfig()
+	c.AutoStart = enabled
+	return m.commitAutostart(*c, autostartService)
 }
 
 // --- Настройки ---
@@ -156,26 +141,7 @@ func (m *Manager) GetGameFilterMode() string {
 
 // SetGameFilterMode устанавливает режим Game Filter
 func (m *Manager) SetGameFilterMode(mode string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.SetGameFilterMode(domain.GameFilterMode(mode))
-	return m.saveLocked()
-}
-
-// GetGameFilter возвращает состояние Game Filter (deprecated, для обратной совместимости)
-func (m *Manager) GetGameFilter() bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.config.GetGameFilterMode().IsEnabled()
-}
-
-// SetGameFilter устанавливает состояние Game Filter (deprecated, для обратной совместимости)
-func (m *Manager) SetGameFilter(enabled bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	mode := domain.GameFilterModeFromBool(enabled)
-	m.config.SetGameFilterMode(mode)
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) { c.SetGameFilterMode(domain.GameFilterMode(mode)) })
 }
 
 // GetIpsetMode возвращает режим ipset
@@ -187,10 +153,7 @@ func (m *Manager) GetIpsetMode() string {
 
 // SetIpsetMode устанавливает режим ipset
 func (m *Manager) SetIpsetMode(mode string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.IpsetMode = mode
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) { c.IpsetMode = mode })
 }
 
 // --- Версия ---
@@ -199,15 +162,12 @@ func (m *Manager) SetIpsetMode(mode string) error {
 func (m *Manager) GetVersion() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.config.Version
+	return m.config.AssetsVersion
 }
 
 // SetVersion устанавливает версию Zapret
 func (m *Manager) SetVersion(version string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.Version = version
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) { c.AssetsVersion = version })
 }
 
 // --- LastAssetsPath ---
@@ -221,8 +181,100 @@ func (m *Manager) GetLastAssetsPath() domain.AssetsPath {
 
 // SetLastAssetsPath устанавливает последний путь к ресурсам
 func (m *Manager) SetLastAssetsPath(path domain.AssetsPath) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.config.LastAssetsPath = path
-	return m.saveLocked()
+	return m.UpdateConfig(func(c *domain.Config) { c.LastAssetsPath = path })
+}
+
+func packageOptions(path domain.AssetsPath) (domain.EngineOptions, domain.GameFilterMode) {
+	o := domain.EngineOptions{}.Defaults()
+	mode := domain.GameFilterDisabled
+	for _, name := range []string{"game_filter", "youtube_ws"} {
+		data, err := os.ReadFile(filepath.Join(path.String(), "utils", name+".enabled"))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+			switch key {
+			case "mode":
+				if name == "youtube_ws" {
+					o.YoutubeWS = value
+				} else {
+					for _, known := range domain.AllGameFilterModeStrings() {
+						if value == known {
+							mode = domain.GameFilterMode(value)
+						}
+					}
+				}
+			case "tcp":
+				o.TCP = value
+			case "udp":
+				o.UDP = value
+			}
+		}
+	}
+	if o.Validate() != nil {
+		o = domain.EngineOptions{}.Defaults()
+	}
+	return o, mode
+}
+
+func (m *Manager) GetEngineOptions() domain.EngineOptions {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.config.Engine.Defaults()
+}
+
+func (m *Manager) SetEngineOptions(o domain.EngineOptions) error {
+	if err := o.Validate(); err != nil {
+		return err
+	}
+	return m.UpdateConfig(func(c *domain.Config) { c.Engine = o })
+}
+
+func (m *Manager) prepareFiles(assetsPath domain.AssetsPath, workingDir string, engine domain.EngineOptions, mode string) error {
+	// Файловые операции без блокировки
+	if err := m.workspace.PrepareWorkingDirectory(assetsPath, workingDir); err != nil {
+		return err
+	}
+
+	data, err := os.ReadFile(filepath.Join(m.GetHostsDir(), "ipset-download.txt"))
+	if err == nil {
+		if err = os.WriteFile(filepath.Join(workingDir, "lists", "ipset-all.txt.backup"), data, 0644); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	for target, name := range map[string]string{"ACTIVE_DISCORD_UDP.bin": engine.DiscordBlob, "ACTIVE_GAME_UDP.bin": engine.GameBlob} {
+		if name == "" {
+			continue
+		}
+		if filepath.Base(name) != name || !strings.EqualFold(filepath.Ext(name), ".bin") {
+			return fmt.Errorf("некорректный файл: %s", name)
+		}
+		data, err := os.ReadFile(filepath.Join(assetsPath.String(), "bin", name))
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(workingDir, "bin", target), data, 0644); err != nil {
+			return err
+		}
+	}
+	if mode == "" {
+		mode = domain.DefaultIpsetMode.String()
+	}
+	return ipset.NewFileManager(m.GetCustomIpsetPath()).UpdateMode(workingDir, mode)
+}
+
+// InstallPackage prepares a fresh working copy before switching the saved paths.
+func (m *Manager) InstallPackage(path domain.AssetsPath) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	c := m.GetConfig()
+	if c.Engine.YoutubeWS == "" {
+		options, mode := packageOptions(path)
+		c.Engine = options
+		c.SetGameFilterMode(mode)
+	}
+	return m.install(c, path, nil)
 }

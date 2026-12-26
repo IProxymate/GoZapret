@@ -11,9 +11,9 @@ type Service struct {
 }
 
 // NewService создает новый сервис управления ipset
-func NewService() *Service {
+func NewService(customPath string) *Service {
 	return &Service{
-		fileManager:   NewFileManager(),
+		fileManager:   NewFileManager(customPath),
 		backupManager: NewBackupManager(),
 	}
 }

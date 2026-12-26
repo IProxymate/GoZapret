@@ -7,16 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/IProxymate/GoZapret/internal/domain"
 )
 
 // FileManager управляет файлами ipset
-type FileManager struct{}
+type FileManager struct{ customPath string }
 
 // NewFileManager создает новый менеджер файлов
-func NewFileManager() *FileManager {
-	return &FileManager{}
+func NewFileManager(customPath string) *FileManager {
+	return &FileManager{customPath: customPath}
 }
 
 // UpdateMode обновляет содержимое файла ipset-all.txt в зависимости от режима
@@ -95,7 +93,10 @@ func (f *FileManager) writeLoadedMode(workingDir string, ipsetFilePath string) e
 	}
 
 	// Загружаем пользовательские подсети
-	customSubnets := f.loadCustomSubnets(workingDir)
+	customSubnets, err := f.loadCustomSubnets()
+	if err != nil {
+		return err
+	}
 
 	// Объединяем базовый контент с пользовательскими подсетями
 	finalContent := baseContent
@@ -150,26 +151,14 @@ func (f *FileManager) GetCurrentMode(workingDir string) (string, error) {
 }
 
 // loadCustomSubnets загружает пользовательские подсети из файла ipset-include-user.txt
-func (f *FileManager) loadCustomSubnets(workingDir string) []string {
-	// Путь к файлу пользовательских подсетей в директории конфигурации
-	configDir, err := os.UserConfigDir()
-	if err != nil {
-		slog.Warn("Ошибка получения директории конфигурации", "error", err)
-		return nil
-	}
-
-	customIpsetPath := filepath.Join(configDir, domain.AppName, domain.HostsDirName, domain.IpsetIncludeUserFile)
-
-	// Проверяем существование файла
-	if _, err := os.Stat(customIpsetPath); os.IsNotExist(err) {
-		return nil
-	}
-
+func (f *FileManager) loadCustomSubnets() ([]string, error) {
 	// Читаем файл
-	file, err := os.Open(customIpsetPath)
+	file, err := os.Open(f.customPath)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
-		slog.Warn("Ошибка открытия файла пользовательских подсетей", "error", err)
-		return nil
+		return nil, err
 	}
 	defer file.Close()
 
@@ -184,10 +173,5 @@ func (f *FileManager) loadCustomSubnets(workingDir string) []string {
 		subnets = append(subnets, line)
 	}
 
-	if err := scanner.Err(); err != nil {
-		slog.Warn("Ошибка чтения файла пользовательских подсетей", "error", err)
-		return nil
-	}
-
-	return subnets
+	return subnets, scanner.Err()
 }

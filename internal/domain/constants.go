@@ -64,30 +64,6 @@ func (m GameFilterMode) UDPEnabled() bool {
 	return m == GameFilterUDP || m == GameFilterAll
 }
 
-// TCPValue возвращает значение для подстановки в %GameFilterTCP%
-func (m GameFilterMode) TCPValue() string {
-	if m.TCPEnabled() {
-		return "1024-65535"
-	}
-	return "12"
-}
-
-// UDPValue возвращает значение для подстановки в %GameFilterUDP%
-func (m GameFilterMode) UDPValue() string {
-	if m.UDPEnabled() {
-		return "1024-65535"
-	}
-	return "12"
-}
-
-// LegacyValue возвращает значение для подстановки в старый %GameFilter%
-func (m GameFilterMode) LegacyValue() string {
-	if m.IsEnabled() {
-		return "1024-65535"
-	}
-	return "12"
-}
-
 // AllGameFilterModeStrings возвращает все доступные режимы Game Filter как строки
 func AllGameFilterModeStrings() []string {
 	return []string{
@@ -167,14 +143,14 @@ const (
 	LegacyListExcludeFile      = "list-extra-exclude.txt"
 	LegacyIpsetCustomFile      = "ipset-custom.txt"
 	LegacyIpsetExcludeUserFile = "ipset-exclude-user.txt"
-	IpsetAllFile          = "ipset-all.txt"
-	ConfigFileName        = "config.json"
-	HostsDirName          = "hosts"
-	BinDirName            = "bin"
-	ListsDirName          = "lists"
-	WorkingDirName        = "working"
-	LogsDirName           = "logs"
-	AppLogFile            = "app.log"
+	IpsetAllFile               = "ipset-all.txt"
+	ConfigFileName             = "config.json"
+	HostsDirName               = "hosts"
+	BinDirName                 = "bin"
+	ListsDirName               = "lists"
+	WorkingDirName             = "working"
+	LogsDirName                = "logs"
+	AppLogFile                 = "app.log"
 )
 
 // Имя приложения

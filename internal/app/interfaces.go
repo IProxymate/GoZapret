@@ -16,7 +16,7 @@ type ProcessManager interface {
 	RestartStrategy(strategy *domain.Strategy, assetsPath domain.AssetsPath, gameFilterMode domain.GameFilterMode) error
 	// IsRunning проверяет, запущен ли процесс
 	IsRunning() bool
-	// IsWinwsProcessRunning проверяет, запущен ли winws.exe в системе
+	// IsWinwsProcessRunning проверяет, запущен ли winws2.exe в системе
 	IsWinwsProcessRunning() bool
 	// GetCurrentProcess возвращает информацию о текущем процессе
 	GetCurrentProcess() *domain.ProcessInfo
@@ -28,6 +28,15 @@ type ProcessManager interface {
 
 // ConfigService определяет интерфейс для управления конфигурацией
 type ConfigService interface {
+	CanSyncAutostart() bool
+	ApplySettings(config.Settings, config.AutostartSetter) error
+	Profiles() ([]config.Profile, error)
+	SnapshotProfile(string) (config.Profile, error)
+	SaveProfile(config.Profile) error
+	ApplyProfile(config.Profile) error
+	DeleteProfile(string) error
+	GetEngineOptions() domain.EngineOptions
+	SetEngineOptions(domain.EngineOptions) error
 	// Load загружает конфигурацию из файла
 	Load() error
 	// Save сохраняет конфигурацию в файл
@@ -38,6 +47,7 @@ type ConfigService interface {
 	// Пути
 	GetAssetsPath() domain.AssetsPath
 	SetAssetsPath(path domain.AssetsPath) error
+	InstallPackage(domain.AssetsPath) error
 	GetWorkingDir() string
 	SetWorkingDir(dir string) error
 	GetHostsDir() string
@@ -53,8 +63,6 @@ type ConfigService interface {
 	GetAutoStart() bool
 	SetAutoStart(enabled bool) error
 	SetAutoStartWithService(enabled bool, autostartService config.AutostartSetter) error
-	GetGameFilter() bool
-	SetGameFilter(enabled bool) error
 	GetGameFilterMode() string
 	SetGameFilterMode(mode string) error
 	GetIpsetMode() string

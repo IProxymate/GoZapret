@@ -137,7 +137,11 @@ func (v *IpsetListView) saveSubnets(text string) {
 			// Если указан просто IP без маски, добавляем /32
 			if !strings.Contains(line, "/") {
 				if net.ParseIP(line) != nil {
-					line = line + "/32"
+					if net.ParseIP(line).To4() == nil {
+						line += "/128"
+					} else {
+						line += "/32"
+					}
 				}
 			}
 			validLines = append(validLines, line)
@@ -160,7 +164,9 @@ func (v *IpsetListView) saveSubnets(text string) {
 	}
 
 	// Обновляем ipset файл
-	v.updateIpsetFile()
+	if v.filePath == v.app.Services.Config.GetCustomIpsetPath() {
+		v.updateIpsetFile()
+	}
 
 	dialog.ShowInformation("Успех",
 		fmt.Sprintf("Список успешно сохранен.\nЗаписей: %d", len(validLines)),
@@ -250,4 +256,3 @@ func (v *IpsetListView) getCountText(text string) string {
 	}
 	return fmt.Sprintf("Записей в списке: %d", count)
 }
-

@@ -2,11 +2,18 @@ package domain_check
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/IProxymate/GoZapret/internal/config"
@@ -25,12 +32,14 @@ const (
 
 // TestResult результат одного теста
 type TestResult struct {
-	Type         TestType
-	Success      bool
-	HTTPCode     int
-	ResponseTime float64
-	Error        error
-	Status       string // OK, ERROR, UNSUP, TIMEOUT
+	Type                   TestType
+	Success                bool
+	HTTPCode               int
+	ResponseTime           float64
+	ConnectTime, FirstByte float64
+	Reason                 string
+	Error                  error
+	Status                 string // OK, ERROR, UNSUP, TIMEOUT
 }
 
 // TargetResult результат проверки одной цели
@@ -55,6 +64,7 @@ type MultiCheckResult struct {
 
 // Target цель для проверки
 type Target struct {
+	Video      bool
 	Name       string
 	URL        string // URL для HTTP проверки (пустой для ping-only)
 	PingTarget string // IP/домен для ping
@@ -62,14 +72,17 @@ type Target struct {
 
 // DPITestResult результат DPI теста
 type DPITestResult struct {
-	TargetID  string
-	Provider  string
-	TestLabel string
-	Code      string
-	SizeBytes int64
-	SizeKB    float64
-	Status    string // OK, FAIL, UNSUPPORTED, LIKELY_BLOCKED
-	ExitCode  int
+	TargetID               string
+	Provider               string
+	TestLabel              string
+	Code                   string
+	SizeBytes              int64
+	SizeKB                 float64
+	Status                 string // OK, FAIL, UNSUPPORTED, LIKELY_BLOCKED
+	ExitCode               int
+	ConnectTime, FirstByte float64
+	Reason                 string
+	Error                  error
 }
 
 // DPITargetResult результат проверки одной DPI цели
@@ -83,18 +96,20 @@ type DPITargetResult struct {
 
 // DPICheckResult результат DPI проверки
 type DPICheckResult struct {
-	Targets       []DPITargetResult
-	TotalOK       int
-	TotalFail     int
-	TotalUnsup    int
-	TotalBlocked  int
-	WarnDetected  bool
-	WarnMinKB     int
-	WarnMaxKB     int
+	Targets      []DPITargetResult
+	TotalOK      int
+	TotalFail    int
+	TotalUnsup   int
+	TotalBlocked int
+	WarnDetected bool
+	WarnMinKB    int
+	WarnMaxKB    int
 }
 
 // StrategyTestResult результат тестирования одной стратегии
 type StrategyTestResult struct {
+	Confirmed      bool
+	Repeat         *StrategyTestResult
 	StrategyName   string
 	StandardResult *MultiCheckResult
 	DPIResult      *DPICheckResult
@@ -159,6 +174,10 @@ func GetDPITargets() []config.DPISuiteTarget {
 
 // CheckAll проверяет все цели параллельно
 func (c *MultiChecker) CheckAll(targets []Target) *MultiCheckResult {
+	return c.CheckAllContext(context.Background(), targets)
+}
+
+func (c *MultiChecker) CheckAllContext(ctx context.Context, targets []Target) *MultiCheckResult {
 	result := &MultiCheckResult{
 		Targets: make([]TargetResult, len(targets)),
 	}
@@ -166,12 +185,19 @@ func (c *MultiChecker) CheckAll(targets []Target) *MultiCheckResult {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
+	sem := make(chan struct{}, c.maxParallel)
 	for i, target := range targets {
 		wg.Add(1)
 		go func(idx int, t Target) {
 			defer wg.Done()
 
-			targetResult := c.checkTarget(t)
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			targetResult := c.checkTarget(ctx, t)
 
 			mu.Lock()
 			result.Targets[idx] = targetResult
@@ -205,10 +231,14 @@ func (c *MultiChecker) CheckAll(targets []Target) *MultiCheckResult {
 
 // CheckDPI выполняет DPI проверку (TCP 16-20 freeze detection)
 func (c *MultiChecker) CheckDPI(targets []config.DPISuiteTarget) *DPICheckResult {
+	return c.CheckDPIContext(context.Background(), targets)
+}
+
+func (c *MultiChecker) CheckDPIContext(ctx context.Context, targets []config.DPISuiteTarget) *DPICheckResult {
 	result := &DPICheckResult{
-		Targets:    make([]DPITargetResult, len(targets)),
-		WarnMinKB:  c.dpiWarnMinKB,
-		WarnMaxKB:  c.dpiWarnMaxKB,
+		Targets:   make([]DPITargetResult, len(targets)),
+		WarnMinKB: c.dpiWarnMinKB,
+		WarnMaxKB: c.dpiWarnMaxKB,
 	}
 
 	var wg sync.WaitGroup
@@ -221,10 +251,14 @@ func (c *MultiChecker) CheckDPI(targets []config.DPISuiteTarget) *DPICheckResult
 		wg.Add(1)
 		go func(idx int, t config.DPISuiteTarget) {
 			defer wg.Done()
-			sem <- struct{}{}        // acquire
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }() // release
 
-			targetResult := c.checkDPITarget(t)
+			targetResult := c.checkDPITarget(ctx, t)
 
 			mu.Lock()
 			result.Targets[idx] = targetResult
@@ -256,7 +290,7 @@ func (c *MultiChecker) CheckDPI(targets []config.DPISuiteTarget) *DPICheckResult
 }
 
 // checkDPITarget проверяет одну DPI цель
-func (c *MultiChecker) checkDPITarget(target config.DPISuiteTarget) DPITargetResult {
+func (c *MultiChecker) checkDPITarget(ctx context.Context, target config.DPISuiteTarget) DPITargetResult {
 	result := DPITargetResult{
 		TargetID: target.ID,
 		Provider: target.Provider,
@@ -282,15 +316,15 @@ func (c *MultiChecker) checkDPITarget(target config.DPISuiteTarget) DPITargetRes
 		wg.Add(1)
 		go func(testLabel string, args []string) {
 			defer wg.Done()
-			testResult := c.runDPICurlTest(target.URL, testLabel, args, rangeSpec)
+			testResult := c.runDPICurlTest(ctx, target.URL, testLabel, args, rangeSpec)
 
+			testMu.Lock()
 			// Проверяем паттерн 16-20KB freeze
-			if testResult.SizeKB >= float64(c.dpiWarnMinKB) && testResult.SizeKB <= float64(c.dpiWarnMaxKB) && testResult.ExitCode != 0 {
+			if testResult.SizeKB >= float64(c.dpiWarnMinKB) && testResult.SizeKB <= float64(c.dpiWarnMaxKB) && testResult.ExitCode != 0 && testResult.Status == "FAIL" {
 				testResult.Status = "LIKELY_BLOCKED"
 				result.Warned = true
 			}
 
-			testMu.Lock()
 			result.Tests = append(result.Tests, testResult)
 			testMu.Unlock()
 		}(tt.Label, tt.Args)
@@ -314,50 +348,29 @@ func (c *MultiChecker) checkDPITarget(target config.DPISuiteTarget) DPITargetRes
 }
 
 // runDPICurlTest выполняет DPI curl тест
-func (c *MultiChecker) runDPICurlTest(url, testLabel string, extraArgs []string, rangeSpec string) DPITestResult {
+func (c *MultiChecker) runDPICurlTest(ctx context.Context, url, testLabel string, extraArgs []string, rangeSpec string) DPITestResult {
 	result := DPITestResult{
 		TestLabel: testLabel,
 		Status:    "FAIL",
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.dpiTimeout+5)*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.dpiTimeout+5)*time.Second)
 	defer cancel()
 
-	args := []string{
+	args := []string{"--disable", "--noproxy", "*",
 		"-L",
 		"--range", rangeSpec,
 		"-m", strconv.Itoa(c.dpiTimeout),
-		"-w", "%{http_code} %{size_download}",
+		"-w", "%{http_code} %{size_download} %{time_connect} %{time_starttransfer}",
 		"-o", "nul",
-		"-s",
+		"-sS",
 	}
 	args = append(args, extraArgs...)
-	args = append(args, url)
+	args = append(args, "--", url)
 
 	output, err := utils.OutputHiddenContext(ctx, "curl", args...)
 	outputStr := strings.TrimSpace(string(output))
 
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			result.ExitCode = exitErr.ExitCode()
-		}
-
-		// Проверяем на unsupported
-		if strings.Contains(strings.ToLower(outputStr), "not support") ||
-			strings.Contains(strings.ToLower(outputStr), "does not support") ||
-			strings.Contains(strings.ToLower(outputStr), "unsupported") ||
-			strings.Contains(strings.ToLower(outputStr), "schannel") ||
-			result.ExitCode == 35 || result.ExitCode == 4 {
-			result.Status = "UNSUPPORTED"
-			result.Code = "UNSUP"
-			return result
-		}
-
-		result.Code = "ERR"
-		return result
-	}
-
-	// Парсим результат: "200 12345"
 	parts := strings.Fields(outputStr)
 	if len(parts) >= 2 {
 		result.Code = parts[0]
@@ -367,11 +380,28 @@ func (c *MultiChecker) runDPICurlTest(url, testLabel string, extraArgs []string,
 		}
 	}
 
+	if len(parts) == 4 {
+		result.ConnectTime, _ = strconv.ParseFloat(parts[2], 64)
+		result.FirstByte, _ = strconv.ParseFloat(parts[3], 64)
+	}
+	if err != nil {
+		status, reason, exit := curlFailure(ctx, err)
+		result.Reason, result.ExitCode, result.Error = reason, exit, err
+		if status == "CANCELLED" {
+			result.Status = status
+		}
+		if status == "UNSUP" {
+			result.Status = "UNSUPPORTED"
+		}
+		return result
+	}
+	result.Reason = "HTTP " + result.Code
 	// Определяем успех
 	if result.Code != "" && result.Code != "ERR" && result.Code != "NA" {
 		code, _ := strconv.Atoi(result.Code)
 		if code >= 200 && code < 400 {
 			result.Status = "OK"
+			result.Reason = ""
 		}
 	}
 
@@ -379,7 +409,7 @@ func (c *MultiChecker) runDPICurlTest(url, testLabel string, extraArgs []string,
 }
 
 // checkTarget проверяет одну цель
-func (c *MultiChecker) checkTarget(target Target) TargetResult {
+func (c *MultiChecker) checkTarget(ctx context.Context, target Target) TargetResult {
 	result := TargetResult{
 		Name:       target.Name,
 		URL:        target.URL,
@@ -388,6 +418,11 @@ func (c *MultiChecker) checkTarget(target Target) TargetResult {
 		Tests:      []TestResult{},
 	}
 
+	if target.Video {
+		result.URL = ""
+		result.Tests = []TestResult{c.videoFragment(ctx, target.URL)}
+		return result
+	}
 	var wg sync.WaitGroup
 
 	// HTTP тесты (если есть URL)
@@ -406,7 +441,7 @@ func (c *MultiChecker) checkTarget(target Target) TargetResult {
 			wg.Add(1)
 			go func(testType TestType, args []string) {
 				defer wg.Done()
-				testResult := c.runCurlTest(target.URL, testType, args)
+				testResult := c.runCurlTest(ctx, target.URL, testType, args)
 				testMu.Lock()
 				result.Tests = append(result.Tests, testResult)
 				testMu.Unlock()
@@ -419,7 +454,7 @@ func (c *MultiChecker) checkTarget(target Target) TargetResult {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			result.PingResult = c.runPingTest(target.PingTarget)
+			result.PingResult = c.runPingTest(ctx, target.PingTarget)
 		}()
 	} else {
 		result.PingResult = "n/a"
@@ -443,65 +478,36 @@ func (c *MultiChecker) checkTarget(target Target) TargetResult {
 }
 
 // runCurlTest выполняет curl тест
-func (c *MultiChecker) runCurlTest(url string, testType TestType, extraArgs []string) TestResult {
+func (c *MultiChecker) runCurlTest(ctx context.Context, url string, testType TestType, extraArgs []string) TestResult {
 	result := TestResult{
 		Type:   testType,
 		Status: "ERROR",
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	args := []string{
+	args := []string{"--disable", "--noproxy", "*",
 		"-I",
-		"-s",
+		"-sS",
 		"-m", "5",
 		"-o", "nul",
-		"-w", "%{http_code};%{time_total}",
+		"-w", "%{http_code};%{time_total};%{time_connect};%{time_starttransfer}",
 	}
 	args = append(args, extraArgs...)
-	args = append(args, url)
+	args = append(args, "--", url)
 
 	output, err := utils.OutputHiddenContext(ctx, "curl", args...)
 
 	if err != nil {
-		// Проверяем на unsupported
-		outputStr := string(output)
-		if strings.Contains(strings.ToLower(outputStr), "not support") ||
-			strings.Contains(strings.ToLower(outputStr), "does not support") {
-			result.Status = "UNSUP"
-			result.Error = fmt.Errorf("протокол не поддерживается")
-			return result
-		}
-
-		if ctx.Err() == context.DeadlineExceeded {
-			result.Status = "TIMEOUT"
-			result.Error = fmt.Errorf("таймаут")
-			return result
-		}
-
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode := exitErr.ExitCode()
-			if exitCode == 28 {
-				result.Status = "TIMEOUT"
-				result.Error = fmt.Errorf("таймаут curl")
-				return result
-			}
-			// TLS версия не поддерживается сервером
-			if exitCode == 35 || exitCode == 4 {
-				result.Status = "UNSUP"
-				result.Error = fmt.Errorf("TLS версия не поддерживается")
-				return result
-			}
-		}
-
-		result.Error = err
+		result.Status, result.Reason, _ = curlFailure(ctx, err)
+		result.Error = fmt.Errorf("%s: %w", result.Reason, err)
 		return result
 	}
-
-	// Парсим результат
 	parts := strings.Split(strings.TrimSpace(string(output)), ";")
-	if len(parts) == 2 {
+	if len(parts) == 4 {
+		result.ConnectTime, _ = strconv.ParseFloat(parts[2], 64)
+		result.FirstByte, _ = strconv.ParseFloat(parts[3], 64)
 		if code, err := strconv.Atoi(parts[0]); err == nil {
 			result.HTTPCode = code
 		}
@@ -516,24 +522,26 @@ func (c *MultiChecker) runCurlTest(url string, testType TestType, extraArgs []st
 		result.Status = "OK"
 	} else if result.HTTPCode == 0 {
 		result.Status = "ERROR"
-		result.Error = fmt.Errorf("нет ответа")
+		result.Reason = "Нет ответа"
+		result.Error = errors.New(result.Reason)
 	} else {
 		result.Status = "ERROR"
-		result.Error = fmt.Errorf("HTTP %d", result.HTTPCode)
+		result.Reason = fmt.Sprintf("HTTP %d", result.HTTPCode)
+		result.Error = errors.New(result.Reason)
 	}
 
 	return result
 }
 
 // runPingTest выполняет ping тест
-func (c *MultiChecker) runPingTest(target string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (c *MultiChecker) runPingTest(ctx context.Context, target string) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	output, err := utils.OutputHiddenContext(ctx, "ping", "-n", "3", "-w", "1000", target)
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return "Timeout"
+		if ctx.Err() == context.Canceled {
+			return "n/a"
 		}
 		return "Timeout"
 	}
@@ -598,7 +606,7 @@ func (c *MultiChecker) CheckSingleDomain(domain string) *TargetResult {
 		PingTarget: domain,
 	}
 
-	result := c.checkTarget(target)
+	result := c.checkTarget(context.Background(), target)
 	return &result
 }
 
@@ -619,4 +627,106 @@ func CalculateDPIScore(result *DPICheckResult) int {
 	}
 	// Штрафуем за blocked
 	return result.TotalOK - result.TotalBlocked*2
+}
+
+func (c *MultiChecker) videoFragment(ctx context.Context, address string) TestResult {
+	result := TestResult{Type: "Видео", Status: "ERROR"}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil || (req.URL.Scheme != "https" && req.URL.Scheme != "http") || req.URL.Hostname() == "" {
+		result.Reason = "Некорректная ссылка"
+		result.Error = errors.New(result.Reason)
+		return result
+	}
+	req.Header.Set("Range", "bytes=0-16383")
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	client := http.Client{Transport: transport}
+	start := time.Now()
+	var connected, firstByte atomic.Int64
+	trace := &httptrace.ClientTrace{
+		ConnectDone: func(_, _ string, err error) {
+			if err == nil {
+				connected.Store(int64(time.Since(start)))
+			}
+		},
+		GotFirstResponseByte: func() { firstByte.Store(int64(time.Since(start))) },
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	resp, err := client.Do(req)
+	if err != nil {
+		result.Error = err
+		result.Status, result.Reason = networkFailure(err)
+		return result
+	}
+	defer resp.Body.Close()
+	result.ConnectTime = time.Duration(connected.Load()).Seconds()
+	result.FirstByte = time.Duration(firstByte.Load()).Seconds()
+	result.HTTPCode = resp.StatusCode
+	if (resp.StatusCode != 200 && resp.StatusCode != 206) || !strings.HasPrefix(resp.Header.Get("Content-Type"), "video/") {
+		result.Reason = fmt.Sprintf("HTTP %d, сервер не вернул видео", resp.StatusCode)
+		result.Error = errors.New(result.Reason)
+		return result
+	}
+	if _, err := io.CopyN(io.Discard, resp.Body, 16384); err != nil {
+		result.Error = err
+		result.Status, result.Reason = networkFailure(err)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			result.Reason = "Неполный видеофрагмент"
+		}
+		return result
+	}
+	result.ResponseTime = time.Since(start).Seconds()
+	result.Success = true
+	result.Status = "OK"
+	return result
+}
+
+func curlFailure(ctx context.Context, err error) (string, string, int) {
+	var exit *exec.ExitError
+	code := -1
+	if errors.As(err, &exit) {
+		code = exit.ExitCode()
+	}
+	if ctx.Err() == context.Canceled {
+		return "CANCELLED", "Отменено", code
+	}
+	if ctx.Err() == context.DeadlineExceeded || code == 28 {
+		return "TIMEOUT", "Таймаут", code
+	}
+	switch code {
+	case 4:
+		return "UNSUP", "Протокол недоступен", code
+	case 5, 6:
+		return "ERROR", "Ошибка DNS", code
+	case 7:
+		return "ERROR", "Ошибка подключения", code
+	case 35:
+		return "ERROR", "Ошибка TLS", code
+	case 51, 58, 60, 77, 83, 90, 91:
+		return "ERROR", "Ошибка сертификата", code
+	default:
+		return "ERROR", fmt.Sprintf("Ошибка curl (%d)", code), code
+	}
+}
+
+func networkFailure(err error) (string, string) {
+	var dns *net.DNSError
+	var cert x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var mismatch x509.HostnameError
+	var netErr net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "CANCELLED", "Отменено"
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return "TIMEOUT", "Таймаут"
+	case errors.As(err, &dns):
+		return "ERROR", "Ошибка DNS"
+	case errors.As(err, &cert) || errors.As(err, &invalid) || errors.As(err, &mismatch):
+		return "ERROR", "Ошибка сертификата"
+	default:
+		return "ERROR", "Ошибка подключения"
+	}
 }

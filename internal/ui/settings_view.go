@@ -1,7 +1,9 @@
 package ui
 
 import (
-	"fmt"
+	"github.com/IProxymate/GoZapret/internal/config"
+	"path/filepath"
+	"strings"
 
 	"github.com/IProxymate/GoZapret/internal/app"
 	"github.com/IProxymate/GoZapret/internal/domain"
@@ -28,7 +30,7 @@ func NewSettingsView(a *app.App) *SettingsView {
 // Show показывает окно настроек
 func (v *SettingsView) Show() {
 	v.window = v.app.FyneApp.NewWindow("Настройки")
-	v.window.Resize(fyne.NewSize(600, 300))
+	v.window.Resize(fyne.NewSize(640, 450))
 	v.window.CenterOnScreen()
 
 	content := v.buildContent()
@@ -57,18 +59,33 @@ func (v *SettingsView) buildContent() fyne.CanvasObject {
 
 	pathContainer := container.NewBorder(nil, nil, nil, browseButton, assetsPathEntry)
 
-	// Автозапуск
-	autoStartCheck := widget.NewCheckWithData("Запускать приложение автоматически", v.app.State.AutoStart)
-	autoStartCheck.OnChanged = func(checked bool) {
-		// Обновляем конфигурацию и применяем настройку автозапуска через сервис
-		if err := v.app.Services.Config.SetAutoStartWithService(checked, v.app.Services.Autostart); err != nil {
-			dialog.ShowError(fmt.Errorf("ошибка настройки автозапуска: %v", err), v.window)
-		} else {
-			// Обновляем состояние биндинга, чтобы гарантировать согласованность
-			v.app.State.AutoStart.Set(checked)
+	options := v.app.Services.Config.GetEngineOptions()
+	ws := widget.NewSelect([]string{"disabled", "ws-disorder", "ws-disorder2", "ws-fake"}, nil)
+	ws.SetSelected(options.YoutubeWS)
+	tcp, udp := widget.NewEntry(), widget.NewEntry()
+	tcp.SetText(options.TCP)
+	udp.SetText(options.UDP)
+	var names []string
+	files, _ := filepath.Glob(filepath.Join(assetsPath.String(), "bin", "*.bin"))
+	for _, path := range files {
+		name := filepath.Base(path)
+		if !strings.HasPrefix(name, "ACTIVE_") {
+			names = append(names, name)
 		}
 	}
-
+	makeSelector := func(value, file string) *widget.Select {
+		standard := file + " (по умолчанию)"
+		selectBox := widget.NewSelect(append([]string{standard}, names...), nil)
+		if value == "" {
+			value = standard
+		}
+		selectBox.SetSelected(value)
+		return selectBox
+	}
+	discordBlob, gameBlob := makeSelector(options.DiscordBlob, "ACTIVE_DISCORD_UDP.bin"), makeSelector(options.GameBlob, "ACTIVE_GAME_UDP.bin")
+	// Автозапуск
+	autoStartCheck := widget.NewCheck("Запускать приложение автоматически", nil)
+	autoStartCheck.SetChecked(v.app.Services.Config.GetAutoStart())
 	// Кнопки
 	saveButton := widget.NewButton("Сохранить", func() {
 		newPath := domain.AssetsPath(assetsPathEntry.Text)
@@ -81,22 +98,19 @@ func (v *SettingsView) buildContent() fyne.CanvasObject {
 			}
 		}
 
-		// Сохраняем путь
-		if err := v.app.Services.Config.SetAssetsPath(newPath); err != nil {
+		next := domain.EngineOptions{YoutubeWS: ws.Selected, TCP: tcp.Text, UDP: udp.Text}
+		if discordBlob.SelectedIndex() > 0 {
+			next.DiscordBlob = discordBlob.Selected
+		}
+		if gameBlob.SelectedIndex() > 0 {
+			next.GameBlob = gameBlob.Selected
+		}
+		if err := next.Validate(); err != nil {
 			dialog.ShowError(err, v.window)
 			return
 		}
-
-		// Перезагружаем стратегии и обновляем рабочую директорию
-		if newPath != "" {
-			if err := v.app.ReloadStrategies(); err != nil {
-				dialog.ShowError(err, v.window)
-				return
-			}
-		}
-
-		dialog.ShowInformation("Успех", "Настройки сохранены", v.window)
-		v.window.Close()
+		input := config.Settings{AssetsPath: newPath, Engine: next, AutoStart: autoStartCheck.Checked}
+		applyChanges(v.app, v.window, "Настройки", func() error { return v.app.Services.Config.ApplySettings(input, v.app.Services.Autostart) }, false)
 	})
 	saveButton.Importance = widget.HighImportance
 
@@ -111,7 +125,8 @@ func (v *SettingsView) buildContent() fyne.CanvasObject {
 		widget.NewLabel("Папка ресурсов Flowseal zapret2"),
 		pathContainer,
 		widget.NewSeparator(),
-		widget.NewLabel("Дополнительные настройки:"),
+		widget.NewForm(widget.NewFormItem("YouTube WS", ws), widget.NewFormItem("Порты TCP", tcp), widget.NewFormItem("Порты UDP", udp), widget.NewFormItem("Discord UDP", discordBlob), widget.NewFormItem("Игровой UDP", gameBlob)),
+		wizardText("Файлы UDP по умолчанию берутся из папки bin выбранного Flowseal. Другой файл заменяет образец только в рабочей копии GoZapret."),
 		autoStartCheck,
 		widget.NewSeparator(),
 		buttonsContainer,

@@ -8,7 +8,7 @@ import (
 	"github.com/IProxymate/GoZapret/internal/domain"
 )
 
-// ReloadStrategies перечитывает стратегии и обновляет файлы в рабочей директории
+// ReloadStrategies перечитывает BAT-файлы из выбранной папки ресурсов
 func (a *App) ReloadStrategies() error {
 	assetsPath := a.Services.Config.GetAssetsPath()
 	if assetsPath == "" {
@@ -16,10 +16,6 @@ func (a *App) ReloadStrategies() error {
 	}
 
 	currentSelected, _ := a.State.SelectedStrategy.Get()
-
-	if err := a.Services.Config.PrepareWorkingDirectory(); err != nil {
-		return fmt.Errorf("ошибка подготовки рабочей директории: %w", err)
-	}
 
 	if _, err := a.Services.StrategyController.LoadStrategies(assetsPath, currentSelected); err != nil {
 		return err
@@ -54,6 +50,7 @@ func (a *App) updateVersionFromServiceBat(assetsPath domain.AssetsPath) {
 
 	currentVersion := a.Services.Config.GetVersion()
 	if currentVersion == newVersion {
+		a.State.Version.Set(newVersion)
 		return
 	}
 

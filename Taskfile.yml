@@ -1,5 +1,5 @@
 # Taskfile для сборки GoZapret
-# Использование: task release VERSION=1.0.4
+# Использование: task release VERSION=2.0.0
 #
 # Требования:
 # - Установлен go-task: https://taskfile.dev/installation/
@@ -39,7 +39,7 @@ tasks:
       - go-winres make
 
   build:
-    desc: Собрать приложение для Windows (task build VERSION=x.x.x)
+    desc: Собрать приложение для Windows (task build VERSION=2.0.0)
     requires:
       vars: [VERSION]
     env:
@@ -47,33 +47,13 @@ tasks:
       GOARCH: amd64
       CGO_ENABLED: '1'
     cmds:
-      # Очистка
-      - cmd: 'powershell -Command "Remove-Item -Path ''{{.OUTPUT_DIR}}'' -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -Path ''*.syso'' -Force -ErrorAction SilentlyContinue"'
-        platforms: [windows]
-      - cmd: rm -rf {{.OUTPUT_DIR}} *.syso
-        platforms: [linux, darwin]
-      # Обновление версии в winres.json
-      - cmd: 'powershell -Command "(Get-Content winres/winres.json) -replace ''\"[0-9]+\.[0-9]+\.[0-9]+\.0\"'', ''\"{{.VERSION}}.0\"'' | Set-Content winres/winres.json"'
-        platforms: [windows]
-      - cmd: sed -i 's/"[0-9]\+\.[0-9]\+\.[0-9]\+\.0"/"{{.VERSION}}.0"/g' winres/winres.json
-        platforms: [linux, darwin]
-      # Генерация .syso с admin манифестом и иконками
-      - go-winres make
-      # Создание директории
-      - cmd: powershell -Command "New-Item -ItemType Directory -Path '{{.OUTPUT_DIR}}' -Force | Out-Null"
-        platforms: [windows]
-      - cmd: mkdir -p {{.OUTPUT_DIR}}
-        platforms: [linux, darwin]
-      # Сборка с go build (использует .syso с admin манифестом)
-      - cmd: 'powershell -NoProfile -Command "go build -ldflags \"-s -w -H=windowsgui -X main.version={{.VERSION}}\" -o {{.OUTPUT_DIR}}/{{.APP_NAME}}.exe ."'
-        platforms: [windows]
-      - cmd: go build -ldflags "-s -w -H=windowsgui -X main.version={{.VERSION}}" -o {{.OUTPUT_DIR}}/{{.APP_NAME}}.exe .
-        platforms: [linux, darwin]
+      - go-winres make --arch amd64 --product-version "{{.VERSION}}" --file-version "{{.VERSION}}"
+      - go build -ldflags "-s -w -H=windowsgui -X main.version={{.VERSION}}" -o "{{.OUTPUT_DIR}}/{{.APP_NAME}}.exe" .
     generates:
       - '{{.OUTPUT_DIR}}/{{.APP_NAME}}.exe'
 
   release:
-    desc: Полная сборка релиза (task release VERSION=x.x.x)
+    desc: Полная сборка релиза (task release VERSION=2.0.0)
     requires:
       vars: [VERSION]
     cmds:
@@ -100,6 +80,43 @@ tasks:
     desc: Запустить тесты
     cmds:
       - go test ./...
+
+  test:race:
+    desc: Проверить конкурентный доступ (требуется CGO)
+    cmds:
+      - go test -tags ci -race ./...
+
+  test:coverage:
+    desc: Собрать покрытие в coverage.out
+    cmds:
+      - go test -tags ci -coverprofile=coverage.out ./...
+      - go tool cover -func=coverage.out
+
+  test:stress:
+    desc: Повторить тесты контроллера и сервисов в случайном порядке
+    cmds:
+      - go test -tags ci -shuffle=on -count=20 ./internal/app ./internal/config ./internal/services/...
+
+  check:
+    desc: Проверить код и тесты
+    cmds:
+      - go vet ./...
+      - task: test
+
+  test:full:
+    desc: Проверить сборку, покрытие, конкурентность и стабильность
+    cmds:
+      - task: check
+      - task: test:coverage
+      - task: test:race
+      - task: test:stress
+
+  test:package:
+    desc: Проверить локальный комплект Flowseal 2.0.0 без запуска драйвера
+    requires:
+      vars: [GOZAPRET_TEST_ASSETS]
+    cmds:
+      - go test -v -count=1 -run ^TestFlowsealPackage$ ./internal/services/process
 
   lint:
     desc: Запустить линтер

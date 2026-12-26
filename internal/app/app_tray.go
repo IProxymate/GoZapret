@@ -10,6 +10,8 @@ import (
 	"github.com/IProxymate/GoZapret/internal/domain"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/data/binding"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
 )
 
@@ -52,16 +54,38 @@ func (a *App) setupTray(icon []byte) {
 		return
 	}
 
-	menu := fyne.NewMenu(domain.AppName,
+	status := fyne.NewMenuItem("Состояние", func() {
+		a.Window.Show()
+		msg := a.Services.StrategyController.GetStatusMessage()
+		if info := a.Services.Process.GetCurrentProcess(); info != nil {
+			if info.Status.IsActive() {
+				msg += fmt.Sprintf("\nРаботает %s", time.Since(info.StartedAt).Round(time.Second))
+				selected, _ := a.State.SelectedStrategy.Get()
+				if selected != info.Strategy.String() || a.Services.Config.GetConfig().UpdatedAt.After(info.StartedAt) {
+					msg += "\nНастройки менялись после запуска. Для применения может потребоваться перезапуск."
+				}
+			}
+			if info.LastError != "" {
+				msg += "\nПоследняя ошибка: " + info.LastError
+			}
+		}
+		dialog.ShowInformation("Состояние GoZapret", msg, a.Window)
+	})
+	menu := fyne.NewMenu(domain.AppName, status,
 		fyne.NewMenuItem("Показать", func() {
 			a.Window.Show()
-			a.Window.Resize(fyne.NewSize(900, 650))
 			a.Window.CenterOnScreen()
 			a.Window.RequestFocus()
 		}),
 	)
 
 	deskApp.SetSystemTrayMenu(menu)
+	a.State.StatusText.AddListener(binding.NewDataListener(func() {
+		msg, _ := a.State.StatusText.Get()
+		if msg != "" {
+			fyne.Do(func() { status.Label = msg; menu.Refresh() })
+		}
+	}))
 	a.Window.SetCloseIntercept(func() {
 		a.Window.Hide()
 	})

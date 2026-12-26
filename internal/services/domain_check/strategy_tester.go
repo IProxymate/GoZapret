@@ -1,11 +1,13 @@
 package domain_check
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -27,12 +29,20 @@ type StrategyTestProgress struct {
 	CurrentStrategy string
 	CurrentIndex    int
 	TotalStrategies int
+	Confirming      bool
 	Phase           string // "starting", "testing", "stopping"
 }
 
 // AllStrategiesTestResult результат тестирования всех стратегий
 type AllStrategiesTestResult struct {
+	StartedAt    time.Time
+	Mode         StrategyTestMode
+	Incomplete   string
+	Control      StrategyTestResult
+	TargetKey    string
 	Results      []StrategyTestResult
+	Baseline     int
+	Tied         []string
 	BestStrategy string
 	BestScore    int
 	TotalTime    time.Duration
@@ -95,54 +105,177 @@ func (t *StrategyTester) TestAllStrategies(
 	targets []Target,
 ) *AllStrategiesTestResult {
 	startTime := time.Now()
-
-	// Создаем контекст с отменой
-	ctx, cancel := context.WithCancel(ctx)
+	result := &AllStrategiesTestResult{StartedAt: startTime, Mode: mode}
 	t.mu.Lock()
+	if t.cancelFunc != nil {
+		t.mu.Unlock()
+		result.Incomplete = "Уже идёт тестирование"
+		return result
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	t.cancelFunc = cancel
 	t.mu.Unlock()
-	defer cancel()
+	defer func() {
+		result.TotalTime = time.Since(startTime)
+		cancel()
+		t.mu.Lock()
+		t.cancelFunc = nil
+		t.mu.Unlock()
+	}()
 
-	result := &AllStrategiesTestResult{
-		Results: make([]StrategyTestResult, len(strategies)),
+	if len(targets) == 0 {
+		targets = GetDefaultTargets()
 	}
-
-	totalStrategies := len(strategies)
-
-	for i, strategy := range strategies {
-		// Проверяем отмену
-		select {
-		case <-ctx.Done():
-			slog.Info("Тестирование стратегий отменено")
-			result.TotalTime = time.Since(startTime)
-			return result
-		default:
+	if mode == TestModeStandard {
+		result.TargetKey = targetKey(targets)
+		result.Control.StandardResult = t.multiChecker.CheckAllContext(ctx, targets)
+		result.Control.Score, result.Control.PingScore = CalculateScore(result.Control.StandardResult)
+	} else {
+		dpiTargets := GetDPITargets()
+		result.TargetKey = targetKey(dpiTargets)
+		result.Control.DPIResult = t.multiChecker.CheckDPIContext(ctx, dpiTargets)
+		result.Control.Score = CalculateDPIScore(result.Control.DPIResult)
+	}
+	result.Baseline = result.Control.Score
+	result.Control.Duration = time.Since(startTime)
+	result.runWithControl(ctx, len(strategies), func(i int, confirming bool) StrategyTestResult {
+		return t.testSingleStrategy(ctx, strategies[i], mode, targets, i+1, len(strategies), confirming)
+	}, func() bool {
+		// The trial process has exited. Verify loss of connectivity independently.
+		var control StrategyTestResult
+		if mode == TestModeStandard {
+			control.StandardResult = t.multiChecker.CheckAllContext(ctx, targets)
+		} else {
+			control.DPIResult = t.multiChecker.CheckDPIContext(ctx, GetDPITargets())
 		}
-
-		currentIndex := i + 1
-
-		// Уведомляем о начале тестирования стратегии
-		t.notifyProgress(StrategyTestProgress{
-			CurrentStrategy: strategy.Name.String(),
-			CurrentIndex:    currentIndex,
-			TotalStrategies: totalStrategies,
-			Phase:           "starting",
-		})
-
-		// Тестируем стратегию
-		result.Results[i] = t.testSingleStrategy(ctx, strategy, mode, targets, currentIndex, totalStrategies)
-	}
-
-	// Определяем лучшую стратегию
-	for _, res := range result.Results {
-		if res.Error == nil && res.Score > result.BestScore {
-			result.BestScore = res.Score
-			result.BestStrategy = res.StrategyName
-		}
-	}
-
-	result.TotalTime = time.Since(startTime)
+		return attempt(control).HasResponse()
+	})
 	return result
+}
+
+// run confirms only candidates that can still tie or beat the best confirmed score.
+// The number of additional measurements is bounded by the initial sample size.
+func (r *AllStrategiesTestResult) run(ctx context.Context, count int, measure func(int, bool) StrategyTestResult) {
+	r.runWithControl(ctx, count, measure, func() bool { return false })
+}
+func (r *AllStrategiesTestResult) runWithControl(ctx context.Context, count int, measure func(int, bool) StrategyTestResult, connected func() bool) {
+	cancelled := func() bool {
+		if ctx.Err() != nil {
+			r.Incomplete = "Проверка отменена"
+			return true
+		}
+		return false
+	}
+	if cancelled() {
+		return
+	}
+	if count == 0 || len(attempt(r.Control).Checks) == 0 {
+		r.Incomplete = "Нет доступных проверок"
+		return
+	}
+	online := attempt(r.Control).HasResponse()
+	noNetwork := func(sample StrategyTestResult) bool {
+		if sample.Error != nil {
+			return false
+		}
+		a := attempt(sample)
+		if a.HasResponse() {
+			online = true
+			return false
+		}
+		if online && a.TransportFailure() {
+			if connected() {
+				return false
+			}
+			if cancelled() {
+				return true
+			}
+			r.Incomplete = "Нет ответов от всех целей. Проверьте подключение"
+			return true
+		}
+		return false
+	}
+	order := make([]int, 0, count)
+	for i := 0; i < count; i++ {
+		if cancelled() {
+			return
+		}
+		trial := measure(i, false)
+		r.Results = append(r.Results, trial)
+		if cancelled() || noNetwork(trial) {
+			return
+		}
+		if trial.Error == nil && trial.Score > r.Baseline {
+			order = append(order, i)
+		}
+	}
+	sort.SliceStable(order, func(i, j int) bool { return r.Results[order[i]].Score > r.Results[order[j]].Score })
+	threshold := r.Baseline
+	for _, i := range order {
+		candidate := &r.Results[i]
+		if cancelled() {
+			return
+		}
+		if candidate.Score < threshold {
+			break
+		}
+		repeat := measure(i, true)
+		candidate.Repeat = &repeat
+		if cancelled() || noNetwork(repeat) {
+			return
+		}
+		if repeat.Error != nil {
+			continue
+		}
+		candidate.Confirmed = true
+		candidate.Score = min(candidate.Score, repeat.Score)
+		threshold = max(threshold, candidate.Score)
+	}
+	if !online {
+		r.Incomplete = "Нет ответа от целей для сравнения"
+		return
+	}
+	if !cancelled() {
+		rankStrategies(r)
+	}
+}
+
+func rankStrategies(result *AllStrategiesTestResult) {
+	result.Tied = nil
+	result.BestStrategy = ""
+	result.BestScore = 0
+	if result.Incomplete != "" {
+		return
+	}
+	sort.SliceStable(result.Results, func(i, j int) bool {
+		a, b := result.Results[i], result.Results[j]
+		if (a.Error == nil) != (b.Error == nil) {
+			return a.Error == nil
+		}
+		if a.Confirmed != b.Confirmed {
+			return a.Confirmed
+		}
+		if a.Score != b.Score {
+			return a.Score > b.Score
+		}
+		return a.StrategyName < b.StrategyName
+	})
+	for _, r := range result.Results {
+		if !r.Confirmed || r.Error != nil || r.Score <= result.Baseline {
+			break
+		}
+		if len(result.Tied) == 0 {
+			result.BestScore = r.Score
+		}
+		if r.Score != result.BestScore {
+			break
+		}
+		result.Tied = append(result.Tied, r.StrategyName)
+	}
+	if len(result.Tied) == 1 {
+		result.BestStrategy = result.Tied[0]
+	}
+
 }
 
 // testSingleStrategy тестирует одну стратегию
@@ -153,37 +286,40 @@ func (t *StrategyTester) testSingleStrategy(
 	targets []Target,
 	currentIndex int,
 	totalStrategies int,
+	confirming bool,
 ) StrategyTestResult {
 	startTime := time.Now()
 	result := StrategyTestResult{
 		StrategyName: strategy.Name.String(),
 	}
 
+	progress := StrategyTestProgress{CurrentStrategy: result.StrategyName, CurrentIndex: currentIndex, TotalStrategies: totalStrategies, Confirming: confirming, Phase: "starting"}
+	t.notifyProgress(progress)
 	// Запускаем winws с этой стратегией
-	cmd, err := t.startWinws(ctx, strategy)
+	var stderr bytes.Buffer
+	cmd, err := t.startWinws(ctx, strategy, &stderr)
 	if err != nil {
 		result.Error = fmt.Errorf("ошибка запуска стратегии: %w", err)
 		result.Duration = time.Since(startTime)
 		return result
 	}
 
-	// Ждём инициализации (5 секунд как в PowerShell скрипте)
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done); cancel() }()
+	defer func() { cancel(); _ = cmd.Process.Kill(); <-done }()
+	checker := t.multiChecker
 	select {
-	case <-ctx.Done():
-		t.stopWinws(cmd)
-		result.Error = ctx.Err()
+	case <-runCtx.Done():
+		<-done
+		result.Error = fmt.Errorf("ядро завершилось: %s (%v)", stderr.String(), runCtx.Err())
 		result.Duration = time.Since(startTime)
 		return result
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Second):
 	}
-
 	// Уведомляем о фазе тестирования
-	t.notifyProgress(StrategyTestProgress{
-		CurrentStrategy: strategy.Name.String(),
-		CurrentIndex:    currentIndex,
-		TotalStrategies: totalStrategies,
-		Phase:           "testing",
-	})
+	progress.Phase = "testing"
+	t.notifyProgress(progress)
 
 	// Выполняем тесты
 	switch mode {
@@ -191,45 +327,44 @@ func (t *StrategyTester) testSingleStrategy(
 		if len(targets) == 0 {
 			targets = GetDefaultTargets()
 		}
-		result.StandardResult = t.multiChecker.CheckAll(targets)
+		result.StandardResult = checker.CheckAllContext(runCtx, targets)
 		result.Score, result.PingScore = CalculateScore(result.StandardResult)
 	case TestModeDPI:
 		dpiTargets := GetDPITargets()
-		result.DPIResult = t.multiChecker.CheckDPI(dpiTargets)
+		result.DPIResult = checker.CheckDPIContext(runCtx, dpiTargets)
 		result.Score = CalculateDPIScore(result.DPIResult)
 	}
 
 	// Уведомляем о фазе остановки
-	t.notifyProgress(StrategyTestProgress{
-		CurrentStrategy: strategy.Name.String(),
-		CurrentIndex:    currentIndex,
-		TotalStrategies: totalStrategies,
-		Phase:           "stopping",
-	})
+	progress.Phase = "stopping"
+	t.notifyProgress(progress)
 
 	// Останавливаем winws
-	t.stopWinws(cmd)
+	if runCtx.Err() != nil {
+		<-done
+		result.Error = fmt.Errorf("проверка прервана: %s (%v)", stderr.String(), runCtx.Err())
+	}
 
 	result.Duration = time.Since(startTime)
 	return result
 }
 
 // startWinws запускает winws с указанной стратегией
-func (t *StrategyTester) startWinws(ctx context.Context, strategy *domain.Strategy) (*exec.Cmd, error) {
-	// Парсим bat файл
-	parsedArgs, err := t.batParser.Parse(strategy.BatFile, t.assetsPath)
+func (t *StrategyTester) startWinws(ctx context.Context, strategy *domain.Strategy, stderr *bytes.Buffer) (*exec.Cmd, error) {
+	if process.NewWindowsProcessMonitor().IsWinwsRunning() {
+		return nil, fmt.Errorf("обнаружен другой процесс winws2.exe")
+	}
+	args, err := t.argsBuilder.Prepare(strategy, t.batParser, t.assetsPath, t.workingBinDir, t.gameFilterMode)
 	if err != nil {
-		return nil, fmt.Errorf("ошибка парсинга bat файла: %w", err)
+		return nil, err
 	}
 
-	// Строим финальные аргументы
-	args := t.argsBuilder.Build(parsedArgs, t.workingBinDir, t.gameFilterMode)
-
 	// Запускаем процесс
-	winwsPath := filepath.Join(t.workingBinDir, "winws.exe")
+	winwsPath := filepath.Join(t.workingBinDir, domain.WinwsExecutable)
 
-	cmd := exec.CommandContext(ctx, winwsPath, args...)
+	cmd := utils.NewHiddenCommandContext(ctx, winwsPath, args...)
 	cmd.Dir = t.workingBinDir
+	cmd.Stderr = stderr
 
 	// Запускаем в фоне (не ждём завершения)
 	if err := cmd.Start(); err != nil {
@@ -238,34 +373,6 @@ func (t *StrategyTester) startWinws(ctx context.Context, strategy *domain.Strate
 
 	slog.Debug("Запущен winws для тестирования", "strategy", strategy.Name, "pid", cmd.Process.Pid)
 	return cmd, nil
-}
-
-// stopWinws останавливает winws
-func (t *StrategyTester) stopWinws(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-
-	// Пытаемся корректно завершить
-	_ = cmd.Process.Kill()
-
-	// Ждём завершения
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		// Принудительно убиваем все winws
-		t.killAllWinws()
-	}
-}
-
-// killAllWinws убивает все процессы winws
-func (t *StrategyTester) killAllWinws() {
-	_, _ = utils.OutputHidden("taskkill", "/F", "/IM", "winws.exe")
 }
 
 // notifyProgress уведомляет о прогрессе
@@ -277,14 +384,4 @@ func (t *StrategyTester) notifyProgress(progress StrategyTestProgress) {
 	if callback != nil {
 		callback(progress)
 	}
-}
-
-// TestSingleStrategySync синхронно тестирует одну стратегию (для простых случаев)
-func (t *StrategyTester) TestSingleStrategySync(
-	strategy *domain.Strategy,
-	mode StrategyTestMode,
-	targets []Target,
-) StrategyTestResult {
-	ctx := context.Background()
-	return t.testSingleStrategy(ctx, strategy, mode, targets, 1, 1)
 }

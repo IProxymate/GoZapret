@@ -11,6 +11,7 @@ type State struct {
 	// Статус процесса
 	StatusText binding.String
 	IsRunning  binding.Bool
+	Testing    binding.Bool
 
 	// Стратегии
 	SelectedStrategy binding.String
@@ -28,6 +29,7 @@ func NewState() *State {
 	return &State{
 		StatusText:       binding.NewString(),
 		IsRunning:        binding.NewBool(),
+		Testing:          binding.NewBool(),
 		SelectedStrategy: binding.NewString(),
 		Strategies:       binding.NewStringList(),
 		AutoStart:        binding.NewBool(),
@@ -58,5 +60,5 @@ func (s *State) InitFromConfig(configService ConfigService, processManager Proce
 	s.AutoStart.Set(cfg.AutoStart)
 	s.GameFilterMode.Set(cfg.GetGameFilterMode().String())
 	s.IpsetMode.Set(cfg.IpsetMode)
-	s.Version.Set(cfg.Version)
+	s.Version.Set(cfg.AssetsVersion)
 }

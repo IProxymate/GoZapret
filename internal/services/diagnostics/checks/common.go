@@ -124,7 +124,7 @@ func (c *NetworkCheck) Check() *domain.DiagnosticResult {
 	return result
 }
 
-// WinwsCheck проверяет запущенный процесс winws.exe
+// WinwsCheck проверяет запущенный процесс winws2.exe
 type WinwsCheck struct{}
 
 func NewWinwsCheck() *WinwsCheck {
@@ -132,13 +132,13 @@ func NewWinwsCheck() *WinwsCheck {
 }
 
 func (c *WinwsCheck) Name() string {
-	return "Проверка запущенного winws.exe"
+	return "Проверка запущенного winws2.exe"
 }
 
 func (c *WinwsCheck) Check() *domain.DiagnosticResult {
 	start := time.Now()
-	winwsOutput, err := utils.OutputHidden("tasklist", "/FI", "IMAGENAME eq winws.exe")
-	winwsRunning := strings.Contains(string(winwsOutput), "winws.exe")
+	winwsOutput, err := utils.OutputHidden("tasklist", "/FI", "IMAGENAME eq winws2.exe")
+	winwsRunning := strings.Contains(string(winwsOutput), "winws2.exe")
 
 	result := &domain.DiagnosticResult{
 		Name:      c.Name(),
@@ -150,12 +150,12 @@ func (c *WinwsCheck) Check() *domain.DiagnosticResult {
 	if err == nil && winwsRunning {
 		result.Success = true
 		result.Message = "OK"
-		result.Details["result"] = "winws.exe запущен"
+		result.Details["result"] = "winws2.exe запущен"
 		result.Details["output"] = string(winwsOutput)
 	} else {
 		result.Success = false
 		result.Message = "ERROR"
-		result.Details["result"] = "winws.exe не запущен"
+		result.Details["result"] = "winws2.exe не запущен"
 		if err != nil {
 			result.Details["error"] = err.Error()
 		}

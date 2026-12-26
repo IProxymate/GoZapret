@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/dialog"
 
 	"github.com/IProxymate/GoZapret/internal/domain"
 )
@@ -27,7 +26,6 @@ func (a *App) Run() {
 	a.setupTray(iconData)
 	a.requestAssetsPath()
 	a.setupProcessErrorCallback()
-	a.setupSelfUpdater()
 
 	// Создаём MainView через фабрику
 	if a.mainViewFactory != nil {
@@ -52,6 +50,7 @@ func (a *App) setupSingleInstance() {
 
 // setupLifecycle настраивает обработчики жизненного цикла
 func (a *App) setupLifecycle() {
+	a.FyneApp.Lifecycle().SetOnEnteredForeground(a.UpdateStatus)
 	a.FyneApp.Lifecycle().SetOnStopped(a.onAppStopped)
 }
 
@@ -76,7 +75,7 @@ func (a *App) runInAutostartMode() {
 func (a *App) runInNormalMode() {
 	a.UpdateStatus()
 	a.AppStarted = true
-	a.Window.Resize(fyne.NewSize(900, 650))
+	a.Window.Resize(fyne.NewSize(760, max(float32(395), a.Window.Content().MinSize().Height+16)))
 	a.Window.CenterOnScreen()
 	a.Window.ShowAndRun()
 }
@@ -121,7 +120,8 @@ func (a *App) Shutdown() {
 
 // stopWinwsProcess останавливает процесс winws, если он запущен
 func (a *App) stopWinwsProcess() {
-	if !a.Services.Process.IsRunning() && !a.Services.Process.IsWinwsProcessRunning() {
+	a.Services.StrategyController.Shutdown()
+	if !a.Services.Process.IsRunning() {
 		return
 	}
 
@@ -146,13 +146,6 @@ func (a *App) ActivateWindow() {
 	})
 }
 
-// setupSelfUpdater настраивает сервис самообновления приложения
-func (a *App) setupSelfUpdater() {
-	if err := a.Services.SelfUpdate.SetupWithFyne(a.FyneApp, a.Window); err != nil {
-		a.Logger.Warn("Не удалось настроить self-updater", "error", err)
-	}
-}
-
 // requestAssetsPath запрашивает у пользователя путь к файлам zapret
 func (a *App) requestAssetsPath() {
 	assetsPath := a.Services.Config.GetAssetsPath()
@@ -161,14 +154,5 @@ func (a *App) requestAssetsPath() {
 		return
 	}
 
-	msg := "Добро пожаловать в GoZapret!\n\n" +
-		"Для работы приложения необходимо указать путь к папке с файлами Zapret.\n" +
-		"Обычно это папка, содержащая файлы winws.exe, service.bat и другие компоненты.\n\n" +
-		"Нажмите OK, чтобы выбрать папку."
-
-	infoDialog := dialog.NewInformation("Путь к файлам zapret не установлен", msg, a.Window)
-	infoDialog.SetOnClosed(func() {
-		a.ShowFolderDialog()
-	})
-	infoDialog.Show()
+	a.ShowFolderDialog()
 }

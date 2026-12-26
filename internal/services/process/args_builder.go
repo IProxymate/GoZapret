@@ -1,7 +1,6 @@
 package process
 
 import (
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +10,10 @@ import (
 
 // ConfigManager интерфейс для работы с конфигурацией
 type ConfigManager interface {
+	GetEngineOptions() domain.EngineOptions
 	GetExtraListPath() string
 	GetExcludeListPath() string
-	GetCustomIpsetPath() string
+	GetHostsDir() string
 	GetWorkingDir() string
 }
 
@@ -31,54 +31,61 @@ func NewArgsBuilder(configManager ConfigManager) *ArgsBuilder {
 
 // Build строит финальные аргументы для запуска winws
 func (b *ArgsBuilder) Build(parsedArgs []string, workDir string, gameFilterMode domain.GameFilterMode) []string {
-	rawArgs := strings.Join(parsedArgs, " ")
-
-	// Определяем формат bat-файла (новый или старый)
-	isNewFormat := b.detectNewFormat(rawArgs)
-	slog.Debug("Определён формат bat-файла", "newFormat", isNewFormat, "gameFilterMode", gameFilterMode)
-
-	// Заменяем переменные GameFilter
-	argsStr := b.replaceGameFilterVars(rawArgs, gameFilterMode, isNewFormat)
-
-	// Парсим аргументы с учётом кавычек
-	args := b.parseQuotedArgs(argsStr)
-
-	// Разбиваем --key=value на отдельные --key и value,
-	// чтобы воспроизвести поведение CMD.exe, который обрабатывает '=' как разделитель
-	args = b.splitEqualsArgs(args)
-
-	// Заменяем пути %BIN% и %LISTS%
-	b.replacePathsInArgs(args, workDir)
-
-	// Инжектируем пользовательские списки GoZapret в аргументы (для обоих форматов).
-	// Используем пути напрямую из configManager, без копирования файлов.
-	args = b.injectUserLists(args)
-
-	return args
-}
-
-// detectNewFormat определяет, использует ли bat-файл новый формат (v1.9.7+).
-// Новый формат содержит %GameFilterTCP% / %GameFilterUDP% и/или ссылки на user-списки.
-func (b *ArgsBuilder) detectNewFormat(argsStr string) bool {
-	return strings.Contains(argsStr, "%GameFilterTCP%") ||
-		strings.Contains(argsStr, "%GameFilterUDP%") ||
-		strings.Contains(argsStr, domain.ListExtraFile) ||
-		strings.Contains(argsStr, domain.ListExcludeFile)
-}
-
-// replaceGameFilterVars заменяет переменные GameFilter на значения
-func (b *ArgsBuilder) replaceGameFilterVars(argsStr string, mode domain.GameFilterMode, isNewFormat bool) string {
-	if isNewFormat {
-		// Новый формат: раздельные переменные TCP и UDP
-		argsStr = strings.ReplaceAll(argsStr, "%GameFilterTCP%", mode.TCPValue())
-		argsStr = strings.ReplaceAll(argsStr, "%GameFilterUDP%", mode.UDPValue())
-		slog.Debug("Замена GameFilter (новый формат)", "tcp", mode.TCPValue(), "udp", mode.UDPValue())
+	o := domain.EngineOptions{}.Defaults()
+	if b.configManager != nil {
+		o = b.configManager.GetEngineOptions()
 	}
+	tcp, udp := "12", "12"
+	if gameFilterMode.TCPEnabled() {
+		tcp = o.TCP
+	}
+	if gameFilterMode.UDPEnabled() {
+		udp = o.UDP
+	}
+	options, profile := youtubeArguments(o.YoutubeWS)
+	raw := strings.NewReplacer("%YoutubeWSOptions%", options, "%YoutubeWSProfile%", profile, "%GameFilterTCP%", tcp, "%GameFilterUDP%", udp).Replace(strings.Join(parsedArgs, " "))
+	root := filepath.Dir(workDir)
+	paths := strings.NewReplacer("%BIN%", workDir+string(filepath.Separator), "%LUA%", filepath.Join(root, "lua")+string(filepath.Separator), "%LISTS%", filepath.Join(root, "lists")+string(filepath.Separator))
+	var result []string
+	for _, arg := range b.parseQuotedArgs(raw) {
+		arg = paths.Replace(arg)
+		result = append(result, arg)
+		if b.configManager == nil {
+			continue
+		}
+		var user string
+		switch {
+		case strings.HasPrefix(arg, "--ipset-exclude=") && filepath.Base(strings.TrimPrefix(arg, "--ipset-exclude=")) == "ipset-exclude-user.txt":
+			user = filepath.Join(b.configManager.GetHostsDir(), "ipset-exclusions.txt")
+		case strings.HasPrefix(arg, "--hostlist=") && filepath.Base(strings.TrimPrefix(arg, "--hostlist=")) == "list-general-user.txt":
+			user = b.configManager.GetExtraListPath()
+		case strings.HasPrefix(arg, "--hostlist-exclude=") && filepath.Base(strings.TrimPrefix(arg, "--hostlist-exclude=")) == "list-exclude-user.txt":
+			user = b.configManager.GetExcludeListPath()
+		}
+		if user != "" {
+			if st, err := os.Stat(user); err == nil && st.Size() > 0 {
+				flag, _, _ := strings.Cut(arg, "=")
+				result = append(result, flag+"="+user)
+			}
+		}
+	}
+	return result
+}
 
-	// Старый формат (или fallback): единая переменная %GameFilter%
-	argsStr = strings.ReplaceAll(argsStr, "%GameFilter%", mode.LegacyValue())
-
-	return argsStr
+func youtubeArguments(mode string) (string, string) {
+	if mode == "disabled" {
+		return "", ""
+	}
+	opts := `--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"%LUA%wssize-compensate.lua" --lua-init=@"%LUA%wssize-retry.lua"`
+	action := "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero"
+	switch mode {
+	case "ws-disorder2":
+		action = "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero"
+	case "ws-fake":
+		opts += " --blob=gz:0x00000000"
+		action = "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero"
+	}
+	return opts, "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello " + action + " --new"
 }
 
 // parseQuotedArgs парсит строку аргументов с учётом кавычек
@@ -111,189 +118,4 @@ func (b *ArgsBuilder) parseQuotedArgs(argsStr string) []string {
 	}
 
 	return args
-}
-
-// splitEqualsArgs разбивает аргументы формата --key=value на отдельные --key и value.
-// CMD.exe обрабатывает '=' как разделитель, поэтому bat-файл --dpi-desync=fake
-// превращается в два аргумента: --dpi-desync и fake.
-// Без этого winws.exe может некорректно обрабатывать некоторые параметры.
-func (b *ArgsBuilder) splitEqualsArgs(args []string) []string {
-	result := make([]string, 0, len(args)*2)
-
-	for _, arg := range args {
-		// Обрабатываем только аргументы, начинающиеся с --
-		if strings.HasPrefix(arg, "--") && strings.Contains(arg, "=") {
-			eqIdx := strings.Index(arg, "=")
-			key := arg[:eqIdx]
-			value := arg[eqIdx+1:]
-
-			result = append(result, key)
-			if value != "" {
-				result = append(result, value)
-			}
-		} else {
-			result = append(result, arg)
-		}
-	}
-
-	return result
-}
-
-// replacePathsInArgs заменяет относительные пути и переменные на абсолютные в аргументах
-func (b *ArgsBuilder) replacePathsInArgs(args []string, workDir string) {
-	tempDir := filepath.Dir(workDir)
-	binDir := workDir
-	listsDir := filepath.Join(tempDir, "lists")
-
-	slog.Debug("Замена путей в аргументах", "binDir", binDir, "listsDir", listsDir)
-
-	for i, arg := range args {
-		// Заменяем переменные %BIN% и %LISTS% на пути
-		arg = strings.ReplaceAll(arg, "%BIN%", binDir+string(filepath.Separator))
-		arg = strings.ReplaceAll(arg, "%LISTS%", listsDir+string(filepath.Separator))
-
-		args[i] = arg
-	}
-}
-
-// injectUserLists инжектирует пользовательские списки GoZapret в аргументы.
-// Использует пути к файлам напрямую из configManager (без копирования).
-// Работает для обоих форматов bat-файлов (старого и нового).
-// Аргументы уже разбиты splitEqualsArgs, поэтому --hostlist и значение — отдельные элементы.
-//
-// Инжекция происходит ТОЛЬКО в "общие" профили — те, которые уже содержат ссылку
-// на list-general.txt или list-general-user.txt. Специализированные профили
-// (list-google.txt, hostlist-domains и т.д.) не затрагиваются.
-func (b *ArgsBuilder) injectUserLists(args []string) []string {
-	if b.configManager == nil {
-		return args
-	}
-
-	extraListPath := b.configManager.GetExtraListPath()
-	excludeListPath := b.configManager.GetExcludeListPath()
-
-	// Проверяем, существуют ли файлы и не пусты ли они
-	extraExists := b.isFileNotEmpty(extraListPath)
-	excludeExists := b.isFileNotEmpty(excludeListPath)
-
-	if !extraExists && !excludeExists {
-		slog.Debug("Пользовательские списки GoZapret пусты — инжекция не требуется")
-		return args
-	}
-
-	// Разбиваем аргументы на профили (секции между --new)
-	profiles := b.splitProfiles(args)
-
-	// Собираем результат
-	newArgs := make([]string, 0, len(args)+30)
-
-	for i, profile := range profiles {
-		if i > 0 {
-			newArgs = append(newArgs, "--new")
-		}
-
-		// Инжектируем только в "общие" профили (содержащие list-general)
-		if b.isGeneralProfile(profile) {
-			profile = b.injectIntoProfile(profile, extraListPath, excludeListPath, extraExists, excludeExists)
-		}
-
-		newArgs = append(newArgs, profile...)
-	}
-
-	if extraExists || excludeExists {
-		slog.Info("Пользовательские списки GoZapret инжектированы",
-			"extraList", extraExists, "excludeList", excludeExists)
-	}
-
-	return newArgs
-}
-
-// splitProfiles разбивает аргументы на профили (секции, разделённые --new)
-func (b *ArgsBuilder) splitProfiles(args []string) [][]string {
-	var profiles [][]string
-	var current []string
-
-	for _, arg := range args {
-		if arg == "--new" {
-			profiles = append(profiles, current)
-			current = nil
-		} else {
-			current = append(current, arg)
-		}
-	}
-	if len(current) > 0 {
-		profiles = append(profiles, current)
-	}
-
-	return profiles
-}
-
-// isGeneralProfile проверяет, является ли профиль "общим" — содержит ли он
-// ссылку на list-general.txt или list-general-user.txt.
-// Специализированные профили (list-google, hostlist-domains и т.д.) не затрагиваются.
-func (b *ArgsBuilder) isGeneralProfile(profile []string) bool {
-	for _, arg := range profile {
-		// Проверяем, содержит ли значение аргумента "list-general"
-		if strings.Contains(filepath.Base(arg), "list-general") {
-			return true
-		}
-	}
-	return false
-}
-
-// injectIntoProfile инжектирует пользовательские списки в один профиль
-func (b *ArgsBuilder) injectIntoProfile(profile []string, extraListPath, excludeListPath string, extraExists, excludeExists bool) []string {
-	newProfile := make([]string, 0, len(profile)+4)
-
-	addedExtra := false
-	addedExclude := false
-	pendingInject := ""
-
-	for _, arg := range profile {
-		newProfile = append(newProfile, arg)
-
-		// Если ожидаем значение после флага — инжектируем после него
-		if pendingInject != "" {
-			switch pendingInject {
-			case "hostlist":
-				if !addedExtra {
-					if extraExists {
-						newProfile = append(newProfile, "--hostlist", extraListPath)
-						slog.Debug("Инжектирован --hostlist GoZapret в профиль", "path", extraListPath)
-					}
-					if excludeExists && !addedExclude {
-						newProfile = append(newProfile, "--hostlist-exclude", excludeListPath)
-						addedExclude = true
-					}
-					addedExtra = true
-				}
-			case "hostlist-exclude":
-				if !addedExclude && excludeExists {
-					newProfile = append(newProfile, "--hostlist-exclude", excludeListPath)
-					slog.Debug("Инжектирован --hostlist-exclude GoZapret в профиль", "path", excludeListPath)
-					addedExclude = true
-				}
-			}
-			pendingInject = ""
-			continue
-		}
-
-		// Запоминаем флаг — следующий аргумент будет его значением
-		if !addedExtra && arg == "--hostlist" {
-			pendingInject = "hostlist"
-		} else if !addedExclude && arg == "--hostlist-exclude" {
-			pendingInject = "hostlist-exclude"
-		}
-	}
-
-	return newProfile
-}
-
-// isFileNotEmpty проверяет, существует ли файл и содержит ли он реальные данные
-func (b *ArgsBuilder) isFileNotEmpty(filePath string) bool {
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return false
-	}
-	return info.Size() > 0
 }

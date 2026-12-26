@@ -157,5 +157,14 @@ func (w *WorkspaceManager) PrepareWorkingDirectory(assetsPath domain.AssetsPath,
 			return fmt.Errorf("копирование %s: %w", name, err)
 		}
 	}
+	for _, name := range []string{"list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt"} {
+		file, err := os.OpenFile(filepath.Join(workingDir, domain.ListsDirName, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		if err = file.Close(); err != nil {
+			return err
+		}
+	}
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/IProxymate/GoZapret/internal/app"
 	"github.com/IProxymate/GoZapret/internal/domain"
@@ -19,6 +20,7 @@ import (
 
 // DomainCheckView представление для проверки доменов
 type DomainCheckView struct {
+	snapshots    []domain.Strategy
 	app          *app.App
 	multiChecker *domain_check.MultiChecker
 }
@@ -99,14 +101,7 @@ func (v *DomainCheckView) createSingleCheckTab(window fyne.Window) fyne.CanvasOb
 	checkButton.Importance = widget.HighImportance
 
 	// Инструкция
-	instructionLabel := widget.NewLabel(
-		"💡 Проверка выполняет тесты HTTP, TLS 1.2, TLS 1.3 и Ping.\n\n" +
-			"Статусы:\n" +
-			"• OK - тест пройден успешно\n" +
-			"• ERROR - ошибка подключения (возможна блокировка)\n" +
-			"• UNSUP - протокол не поддерживается сервером\n" +
-			"• TIMEOUT - превышено время ожидания",
-	)
+	instructionLabel := widget.NewLabel("Сначала измерим соединение без стратегии, затем сравним результаты и перепроверим лидеров. После проверки возобновим прерванную стратегию.")
 	instructionLabel.Wrapping = fyne.TextWrapWord
 
 	// Компоновка
@@ -350,9 +345,11 @@ func (v *DomainCheckView) createStrategyTestTab(window fyne.Window) fyne.CanvasO
 	statsLabel.Hide()
 
 	// Выбор режима тестирования
-	modeSelect := widget.NewSelect([]string{"Стандартные тесты (HTTP/Ping)", "DPI тесты (TCP 16-20)"}, nil)
+	modeSelect := widget.NewSelect([]string{"Стандартные тесты (HTTP/Ping)", "YouTube", "Discord", "DPI тесты (TCP 16-20)"}, nil)
 	modeSelect.SetSelected("Стандартные тесты (HTTP/Ping)")
 
+	videoURL := widget.NewEntry()
+	videoURL.SetPlaceHolder("Необязательно: прямая ссылка на видео googlevideo.com")
 	// Контекст для отмены
 	var cancelFunc context.CancelFunc
 	var tester *domain_check.StrategyTester
@@ -379,21 +376,25 @@ func (v *DomainCheckView) createStrategyTestTab(window fyne.Window) fyne.CanvasO
 		}
 
 		// Проверяем, не запущен ли уже winws
-		if v.app.Services.Process.IsRunning() || v.app.Services.Process.IsWinwsProcessRunning() {
+		if !v.app.Services.Process.IsRunning() && v.app.Services.Process.IsWinwsProcessRunning() {
+			dialog.ShowInformation("Обнаружен внешний zapret2", "Проверка соединения доступна. Для сравнения стратегий остановите внешний экземпляр zapret2.", window)
+			return
+		}
+		if v.app.Services.Process.IsRunning() {
 			dialog.ShowConfirm("Внимание",
 				"Для тестирования необходимо остановить текущий процесс zapret.\nОстановить?",
 				func(confirmed bool) {
 					if confirmed {
-						_ = v.app.Services.StrategyController.StopStrategy()
-						// Запускаем тестирование после остановки
-						v.startStrategyTest(window, modeSelect, progressBar, statusLabel, statsLabel, resultsContainer, checkButton, cancelButton, &tester, &cancelFunc)
+						prior := v.app.Services.StrategyController.GetCurrentStrategyName()
+
+						v.startStrategyTest(window, modeSelect, videoURL.Text, progressBar, statusLabel, statsLabel, resultsContainer, checkButton, cancelButton, &tester, &cancelFunc, prior)
 					}
 				},
 				window)
 			return
 		}
 
-		v.startStrategyTest(window, modeSelect, progressBar, statusLabel, statsLabel, resultsContainer, checkButton, cancelButton, &tester, &cancelFunc)
+		v.startStrategyTest(window, modeSelect, videoURL.Text, progressBar, statusLabel, statsLabel, resultsContainer, checkButton, cancelButton, &tester, &cancelFunc, "")
 	})
 	checkButton.Importance = widget.HighImportance
 
@@ -424,7 +425,15 @@ func (v *DomainCheckView) createStrategyTestTab(window fyne.Window) fyne.CanvasO
 		widget.NewAccordionItem("Доступные стратегии", strategiesLabel),
 	)
 
-	buttonsContainer := container.NewHBox(checkButton, cancelButton)
+	if len(v.snapshots) > 0 {
+		checkButton.SetText("Проверить выбранные стратегии")
+		names := []string{}
+		for _, s := range v.snapshots {
+			names = append(names, s.Name.String())
+		}
+		strategiesLabel.SetText(strings.Join(names, ", "))
+	}
+	buttonsContainer := container.NewHBox(checkButton, cancelButton, widget.NewButton("История…", func() { v.showHistory(window) }))
 
 	topContent := container.NewVBox(
 		widget.NewLabelWithStyle("Тестирование стратегий", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}),
@@ -432,7 +441,7 @@ func (v *DomainCheckView) createStrategyTestTab(window fyne.Window) fyne.CanvasO
 		instructionLabel,
 		widget.NewSeparator(),
 		widget.NewForm(
-			widget.NewFormItem("Режим тестирования:", modeSelect),
+			widget.NewFormItem("Режим тестирования:", modeSelect), widget.NewFormItem("Проверка видео", videoURL),
 		),
 		strategiesAccordion,
 		widget.NewSeparator(),
@@ -452,6 +461,7 @@ func (v *DomainCheckView) createStrategyTestTab(window fyne.Window) fyne.CanvasO
 func (v *DomainCheckView) startStrategyTest(
 	window fyne.Window,
 	modeSelect *widget.Select,
+	videoURL string,
 	progressBar *widget.ProgressBar,
 	statusLabel *widget.Label,
 	statsLabel *widget.Label,
@@ -460,10 +470,11 @@ func (v *DomainCheckView) startStrategyTest(
 	cancelButton *widget.Button,
 	testerPtr **domain_check.StrategyTester,
 	cancelFuncPtr *context.CancelFunc,
+	prior string,
 ) {
 	// Получаем список стратегий
 	strategyNames, _ := v.app.State.Strategies.Get()
-	if len(strategyNames) == 0 {
+	if len(strategyNames) == 0 && len(v.snapshots) == 0 {
 		dialog.ShowError(fmt.Errorf("нет загруженных стратегий"), window)
 		return
 	}
@@ -477,6 +488,12 @@ func (v *DomainCheckView) startStrategyTest(
 		}
 	}
 
+	if len(v.snapshots) > 0 {
+		strategies = nil
+		for i := range v.snapshots {
+			strategies = append(strategies, &v.snapshots[i])
+		}
+	}
 	if len(strategies) == 0 {
 		dialog.ShowError(fmt.Errorf("не удалось загрузить стратегии"), window)
 		return
@@ -509,7 +526,18 @@ func (v *DomainCheckView) startStrategyTest(
 
 	// Создаём контекст с отменой
 	ctx, cancel := context.WithCancel(context.Background())
+	finish, err := v.app.Services.StrategyController.BeginTest(cancel, prior != "")
+	if err != nil {
+		cancel()
+		dialog.ShowError(err, window)
+		return
+	}
 	*cancelFuncPtr = cancel
+	closed := false
+	window.SetOnClosed(func() { closed = true; cancel() })
+	v.app.State.Testing.Set(true)
+	started := time.Now()
+	version := v.app.Services.Config.GetVersion()
 
 	// Настраиваем UI
 	progressBar.SetValue(0)
@@ -523,6 +551,9 @@ func (v *DomainCheckView) startStrategyTest(
 	// Настраиваем callback прогресса
 	tester.SetProgressCallback(func(progress domain_check.StrategyTestProgress) {
 		fyne.Do(func() {
+			if closed {
+				return
+			}
 			// Вычисляем прогресс с защитой от отрицательных значений
 			var progressValue float64
 			if progress.TotalStrategies > 0 && progress.CurrentIndex > 0 {
@@ -544,6 +575,9 @@ func (v *DomainCheckView) startStrategyTest(
 			if progressValue > 1 {
 				progressValue = 1
 			}
+			if progress.Confirming {
+				progressValue = 1
+			}
 			progressBar.SetValue(progressValue)
 
 			phaseText := ""
@@ -556,6 +590,11 @@ func (v *DomainCheckView) startStrategyTest(
 				phaseText = "остановка"
 			}
 
+			if progress.Confirming {
+				phaseText = "повтор · " + phaseText
+			} else if progress.CurrentIndex > 1 {
+				phaseText += fmt.Sprintf(" · ещё ≈ %s до повторов", (time.Since(started) * time.Duration(progress.TotalStrategies-progress.CurrentIndex+1) / time.Duration(progress.CurrentIndex-1)).Round(time.Second))
+			}
 			statusLabel.SetText(fmt.Sprintf("⏳ [%d/%d] %s: %s...",
 				progress.CurrentIndex, progress.TotalStrategies,
 				progress.CurrentStrategy, phaseText))
@@ -563,10 +602,58 @@ func (v *DomainCheckView) startStrategyTest(
 	})
 
 	// Запускаем тестирование в горутине
+	var targets []domain_check.Target
+	if modeSelect.Selected == "YouTube" || modeSelect.Selected == "Discord" {
+		for _, target := range domain_check.GetDefaultTargets() {
+			if strings.HasPrefix(target.Name, modeSelect.Selected) {
+				targets = append(targets, target)
+			}
+		}
+	}
+	if mode == domain_check.TestModeStandard && strings.TrimSpace(videoURL) != "" {
+		if len(targets) == 0 {
+			targets = domain_check.GetDefaultTargets()
+		}
+		targets = append(targets, domain_check.Target{Name: "Видео YouTube (16 КБ)", URL: strings.TrimSpace(videoURL), Video: true})
+	}
+	if mode == domain_check.TestModeStandard && v.app.Services.Config.GetEngineOptions().YoutubeWS != "disabled" {
+		if len(targets) == 0 {
+			targets = domain_check.GetDefaultTargets()
+		}
+		filtered := make([]domain_check.Target, 0, len(targets))
+		for _, target := range targets {
+			if target.PingTarget != "redirector.googlevideo.com" {
+				filtered = append(filtered, target)
+			}
+		}
+		targets = filtered
+	}
 	go func() {
-		result := tester.TestAllStrategies(ctx, strategies, mode, nil)
-
+		result := tester.TestAllStrategies(ctx, strategies, mode, targets)
+		cancel()
+		restoreErr := finish()
+		v.app.State.Testing.Set(false)
+		report := result.Report(version)
+		if len(v.snapshots) > 0 {
+			report.TargetKey = ""
+		}
+		saveErr := domain_check.SaveReport(v.historyDir(), report)
 		fyne.Do(func() {
+			if closed {
+				if restoreErr != nil {
+					dialog.ShowError(restoreErr, v.app.Window)
+				}
+				if saveErr != nil {
+					dialog.ShowError(saveErr, v.app.Window)
+				}
+				return
+			}
+			if saveErr != nil {
+				dialog.ShowError(saveErr, window)
+			}
+			if restoreErr != nil {
+				dialog.ShowError(restoreErr, window)
+			}
 			progressBar.Hide()
 			statusLabel.Hide()
 			checkButton.Enable()
@@ -588,12 +675,21 @@ func (v *DomainCheckView) showStrategyTestResults(container *fyne.Container, sta
 		statsText += fmt.Sprintf("\n🏆 Лучшая стратегия: %s (балл: %d)", result.BestStrategy, result.BestScore)
 	}
 
+	statsText += fmt.Sprintf("\nКонтрольный замер без стратегии: %d", result.Baseline)
+	if len(result.Tied) > 1 {
+		statsText += "\nРавные результаты: " + strings.Join(result.Tied, ", ")
+	} else if result.BestStrategy == "" {
+		statsText += "\nУлучшение относительно контрольного замера не подтверждено"
+	}
+	if result.Incomplete != "" {
+		statsText = "Неполный прогон · " + result.Incomplete + "\n" + statsText
+	}
 	statsLabel.SetText(statsText)
-
+	container.Add(reportRows(result.Report(""), nil))
 	// Результаты по каждой стратегии (сортируем по баллу)
 	for _, res := range result.Results {
 		card := v.createStrategyResultCard(&res, res.StrategyName == result.BestStrategy)
-		container.Add(card)
+		container.Add(widget.NewAccordion(widget.NewAccordionItem("Подробности · "+res.StrategyName, card)))
 	}
 }
 
@@ -630,6 +726,31 @@ func (v *DomainCheckView) createStrategyResultCard(result *domain_check.Strategy
 		scoreLabel.Importance = widget.SuccessImportance
 	}
 	content.Add(scoreLabel)
+	if r := result.StandardResult; r != nil {
+		for _, target := range r.Targets {
+			if len(target.Tests) == 0 {
+				continue
+			}
+			passed := 0
+			for _, test := range target.Tests {
+				if test.Success {
+					passed++
+				}
+			}
+			content.Add(widget.NewLabel(fmt.Sprintf("%s — %d из %d", target.Name, passed, len(target.Tests))))
+		}
+	}
+
+	if len(v.snapshots) == 0 {
+		content.Add(widget.NewButton("Применить стратегию", func() {
+			if err := v.app.Services.Config.SetLastStrategyName(domain.StrategyName(result.StrategyName)); err != nil {
+				dialog.ShowError(err, v.app.Window)
+				return
+			}
+			v.app.State.SelectedStrategy.Set(result.StrategyName)
+			v.app.RestartCurrentStrategy()
+		}))
+	}
 
 	// Заголовок
 	title := result.StrategyName

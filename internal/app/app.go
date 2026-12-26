@@ -17,7 +17,6 @@ import (
 // Это позволяет избежать циклических зависимостей между app и ui пакетами
 type MainViewInterface interface {
 	Build() fyne.CanvasObject
-	UpdateStrategyOptions(items []string, selectedStrategy string)
 }
 
 // MainViewFactory функция для создания MainView
@@ -97,10 +96,6 @@ func (a *App) subscribeToEvents() {
 			a.State.Strategies.Set(data.StrategyNames)
 			a.State.SelectedStrategy.Set(data.SelectedStrategy)
 
-			// Обновляем MainView если он существует
-			if a.mainView != nil {
-				a.mainView.UpdateStrategyOptions(data.StrategyNames, data.SelectedStrategy)
-			}
 			a.Logger.Debug("Стратегии обновлены через EventBus", "count", len(data.StrategyNames))
 		}
 	})
@@ -154,17 +149,17 @@ func (a *App) ShowFolderDialog() {
 		}
 
 		newPath := domain.AssetsPath(uri.Path())
-		if err := a.Services.Config.SetAssetsPath(newPath); err != nil {
-			dialog.ShowError(fmt.Errorf("ошибка сохранения пути: %v", err), a.Window)
-			return
-		}
-
-		if err := a.Services.Config.PrepareWorkingDirectory(); err != nil {
-			dialog.ShowError(fmt.Errorf("ошибка подготовки рабочей директории: %v", err), a.Window)
-			return
-		}
-
-		a.LoadStrategies(newPath)
+		go func() {
+			err := a.Services.Config.InstallPackage(newPath)
+			fyne.Do(func() {
+				if err != nil {
+					dialog.ShowError(err, a.Window)
+					return
+				}
+				a.State.GameFilterMode.Set(a.Services.Config.GetGameFilterMode())
+				a.LoadStrategies(newPath)
+			})
+		}()
 	}, a.Window)
 
 	fileDialog.Resize(fyne.NewSize(800, 600))

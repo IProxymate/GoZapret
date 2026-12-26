@@ -7,11 +7,12 @@ import (
 
 // Strategy представляет стратегию запуска
 type Strategy struct {
-	Name        StrategyName `json:"name"`
-	Description string       `json:"description"`
-	BatFile     BatFileName  `json:"bat_file"`
-	Args        []string     `json:"args,omitempty"`
-	CreatedAt   time.Time    `json:"created_at"`
+	Custom      *CustomStrategy `json:"custom,omitempty"`
+	Name        StrategyName    `json:"name"`
+	Description string          `json:"description"`
+	BatFile     BatFileName     `json:"bat_file"`
+	Args        []string        `json:"args,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
 }
 
 // Validate проверяет корректность стратегии
@@ -20,6 +21,9 @@ func (s *Strategy) Validate() error {
 		return err
 	}
 
+	if s.Custom != nil {
+		return s.Custom.Validate()
+	}
 	if err := s.BatFile.Validate(); err != nil {
 		return err
 	}
@@ -33,16 +37,19 @@ func (s *Strategy) Validate() error {
 
 // Config представляет конфигурацию приложения
 type Config struct {
-	LastStrategyName StrategyName `json:"last_strategy_name"`
-	AssetsPath       AssetsPath   `json:"assets_path"`
-	LastAssetsPath   AssetsPath   `json:"last_assets_path,omitempty"` // Последний путь, для которого копировались файлы
-	AutoStart        bool         `json:"auto_start"`
-	GameFilterMode   string       `json:"game_filter_mode"`      // "disabled", "tcp", "udp", "all"
-	GameFilter       bool         `json:"game_filter,omitempty"` // deprecated: для обратной совместимости при чтении старых конфигов
-	IpsetMode        string       `json:"ipset_mode"`            // "any", "none", "loaded"
-	Version          string       `json:"version"`
-	UpdatedAt        time.Time    `json:"updated_at"`
-	WorkingDir       string       `json:"working_dir,omitempty"`
+	AssetsVersion    string        `json:"assets_version"`
+	ConfigVersion    int           `json:"config_version"`
+	Engine           EngineOptions `json:"engine"`
+	LastStrategyName StrategyName  `json:"last_strategy_name"`
+	AssetsPath       AssetsPath    `json:"assets_path"`
+	LastAssetsPath   AssetsPath    `json:"last_assets_path,omitempty"` // Последний путь, для которого копировались файлы
+	AutoStart        bool          `json:"auto_start"`
+	GameFilterMode   string        `json:"game_filter_mode"`      // "disabled", "tcp", "udp", "all"
+	GameFilter       bool          `json:"game_filter,omitempty"` // deprecated: для обратной совместимости при чтении старых конфигов
+	IpsetMode        string        `json:"ipset_mode"`            // "any", "none", "loaded"
+	Version          string        `json:"version"`
+	UpdatedAt        time.Time     `json:"updated_at"`
+	WorkingDir       string        `json:"working_dir,omitempty"`
 }
 
 // GetGameFilterMode возвращает текущий режим GameFilter с учётом миграции
@@ -58,7 +65,7 @@ func (c *Config) GetGameFilterMode() GameFilterMode {
 // SetGameFilterMode устанавливает режим GameFilter
 func (c *Config) SetGameFilterMode(mode GameFilterMode) {
 	c.GameFilterMode = mode.String()
-	c.GameFilter = mode.IsEnabled() // поддержка обратной совместимости
+	c.GameFilter = false // поддержка обратной совместимости
 }
 
 // Validate проверяет корректность конфигурации

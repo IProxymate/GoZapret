@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -11,6 +12,9 @@ import (
 // StrategyController управляет бизнес-логикой стратегий.
 // Это промежуточный слой между UI и сервисами.
 type StrategyController struct {
+	operation       string
+	cancelTest      context.CancelFunc
+	closing         bool
 	mu              sync.Mutex // сериализует операции start/stop/restart
 	logger          *slog.Logger
 	configService   ConfigService
@@ -41,6 +45,13 @@ func (c *StrategyController) StartStrategy(strategyName string, gameFilterMode s
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if err := c.available(); err != nil {
+		return err
+	}
+	return c.startLocked(strategyName, gameFilterMode)
+}
+
+func (c *StrategyController) startLocked(strategyName, gameFilterMode string) error {
 	if strategyName == "" {
 		return fmt.Errorf("стратегия не выбрана")
 	}
@@ -61,13 +72,22 @@ func (c *StrategyController) StartStrategy(strategyName string, gameFilterMode s
 
 	c.logger.Info("Запуск стратегии", "strategy", strategyName, "gameFilterMode", gameFilterMode)
 
+	// Сразу показываем «Запускается»: разбор bat-файла и подготовка списков
+	// занимают заметное время, кнопка не должна выглядеть залипшей
+	c.eventBus.PublishStatusChanged(true, string(domain.StatusStarting))
+
 	if err := c.processManager.StartStrategy(strategy, assetsPath, domain.GameFilterMode(gameFilterMode)); err != nil {
 		c.eventBus.PublishStrategyError(strategyName, err)
+		c.publishStatusChanged() // возвращаем статус с «Запускается» на фактический
 		return fmt.Errorf("ошибка запуска стратегии: %w", err)
 	}
 
 	// Сохраняем последнюю стратегию
-	c.configService.SetLastStrategyName(domain.StrategyName(strategyName))
+	if c.configService.GetLastStrategyName() != strategy.Name {
+		if err := c.configService.SetLastStrategyName(strategy.Name); err != nil {
+			c.logger.Warn("Не удалось сохранить выбор стратегии", "error", err)
+		}
+	}
 
 	// Публикуем события
 	c.eventBus.PublishStrategyStarted(strategyName, gameFilterMode)
@@ -81,7 +101,18 @@ func (c *StrategyController) StopStrategy() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !c.processManager.IsRunning() && !c.processManager.IsWinwsProcessRunning() {
+	if c.cancelTest != nil {
+		c.cancelTest()
+		c.cancelTest = nil
+		return nil
+	}
+	if err := c.available(); err != nil {
+		return err
+	}
+	return c.stopLocked()
+}
+func (c *StrategyController) stopLocked() error {
+	if !c.processManager.IsRunning() {
 		return fmt.Errorf("процесс не запущен")
 	}
 
@@ -103,7 +134,10 @@ func (c *StrategyController) RestartCurrentStrategy(strategyName string, gameFil
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !c.processManager.IsRunning() && !c.processManager.IsWinwsProcessRunning() {
+	if err := c.available(); err != nil {
+		return err
+	}
+	if !c.processManager.IsRunning() {
 		return nil // Не запущена — нечего перезапускать
 	}
 
@@ -140,7 +174,7 @@ func (c *StrategyController) RestartCurrentStrategy(strategyName string, gameFil
 
 // IsRunning проверяет, запущен ли процесс
 func (c *StrategyController) IsRunning() bool {
-	return c.processManager.IsRunning() || c.processManager.IsWinwsProcessRunning()
+	return c.processManager.IsRunning()
 }
 
 // GetCurrentStrategyName возвращает имя текущей запущенной стратегии
@@ -207,6 +241,9 @@ func (c *StrategyController) GetStatusMessage() string {
 		return string(domain.StatusRunning)
 	}
 
+	if c.processManager.IsWinwsProcessRunning() {
+		return "Обнаружен внешний zapret2"
+	}
 	if lastName := c.GetLastStrategyName(); lastName != "" {
 		return domain.StatusStoppedLastUsed.Format(lastName)
 	}
