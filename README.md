@@ -4,7 +4,7 @@
 
 ![GoZapret Icon](assets/icon256.png)
 
-Графический интерфейс для [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
+Графический интерфейс для [zapret 2](https://github.com/bol-van/zapret2) под Windows с поддержкой [комплекта Flowseal](https://github.com/Flowseal/zapret-discord-youtube)
 
 [![GitHub release](https://img.shields.io/github/v/release/IProxymate/GoZapret)](https://github.com/IProxymate/GoZapret/releases)
 
@@ -12,6 +12,19 @@
 
 > [!IMPORTANT]
 > **Переход с GoZapret 1.x, включая 1.1.0.** GoZapret 2.0.0 использует zapret 2 и `winws2.exe`. Старый комплект с `winws.exe` несовместим с новой версией. Остановите стратегию, закройте приложение и распакуйте [новый комплект Flowseal](https://github.com/Flowseal/zapret-discord-youtube/releases) в отдельную папку. После обновления укажите эту папку в настройках GoZapret.
+
+![Главное окно GoZapret 2.0.0 с быстрым выбором профиля и стратегии](docs/main-window.png)
+
+## Что нового в 2.0.0
+
+- **Поддержка zapret 2.** GoZapret запускает `winws2.exe` и загружает Lua-модули из папки Flowseal.
+- **Профили на главном экране.** Переключайте стратегию, фильтры, параметры движка и четыре пользовательских списка одним нажатием. Перед заменой списков приложение покажет изменения.
+- **Пошаговое создание стратегий.** Объединяйте HTTPS, HTTP/3, HTTP и UDP в одной стратегии. Для каждого блока можно задать порты, сайты, IP-адреса и исключения.
+- **Расширенный редактор.** Настраивайте условия, действия Lua и порядок обработки. Подсказки открываются при наведении на «?». Редактор показывает, какие поля ещё нужно заполнить.
+- **Изменение готовых стратегий.** Создайте копию, замените отдельные действия, настройте параметры или верните исходную обработку из BAT.
+- **Черновики и перенос.** Сохраняйте и импортируйте стратегии в JSON. Экспортируйте их в BAT для запуска с совместимым комплектом без GoZapret.
+- **Сравнение и история.** Сравнивайте исходную и изменённую стратегии, проверяйте доступность сайтов и просматривайте результаты предыдущих тестов.
+- **Настройки UDP.** Выбирайте отдельные файлы образцов данных для Discord и игр.
 
 ## Возможности
 
@@ -22,7 +35,7 @@
 - ⚡ Автозапуск при старте Windows
 
 ### Настройки
-- 🎮 **Game Filter** — фильтрация UDP трафика для игр
+- 🎮 **Game Filter** — выбор TCP, UDP или обоих протоколов для игр
 - 🌐 **Режимы IPset** — выбор режима работы (any/none/loaded)
 - 📝 **Списки доменов** — добавление своих доменов для включения/исключения
 - 🔧 **Пользовательские подсети** — настройка IPset
@@ -37,10 +50,6 @@
 - 🔄 Проверка версии GoZapret и переход на страницу релизов GitHub
 - 📦 Обновление ресурсов zapret
 - 📋 Обновление списка IPset
-
-<div align="center">
-<img width="802" alt="GoZapret Screenshot" src="https://github.com/user-attachments/assets/e44d575c-ce37-49e4-8427-81e21e18311c" />
-</div>
 
 ## Установка
 
@@ -106,5 +115,5 @@ task release VERSION=2.0.0 OUTPUT_DIR=./release/v2
 
 ## Благодарности
 
-- [zapret](https://github.com/bol-van/zapret) — bol-van
+- [zapret 2](https://github.com/bol-van/zapret2) — bol-van
 - [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) — Flowseal
